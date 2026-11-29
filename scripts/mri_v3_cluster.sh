@@ -1,0 +1,22 @@
+#!/bin/bash
+# Source inside the Slurm allocation before starting Python.
+mri_v3_environment() {
+    : "${SLURM_JOB_ID:?}" "${MRI_V3_PROJECT_ROOT:?}" "${MRI_V3_SCRATCH:?}" "${MRI_V3_RUN_DIR:?}"
+    local root scratch
+    root=$(realpath "$MRI_V3_PROJECT_ROOT")
+    scratch=$(realpath "$MRI_V3_SCRATCH")
+    [[ "$scratch" == "$root/tmp/"* && "$MRI_V3_RUN_DIR" == "$root/runs/mri/v3/"* ]] || {
+        echo "Expected scratch under project tmp and outputs under runs/mri/v3" >&2; return 2;
+    }
+    export MRI_GPUS=4
+    # Keep multiprocessing's UNIX socket names below Linux's sockaddr_un limit.
+    export GSBM_SCRATCH_DIR="$root/tmp/j$SLURM_JOB_ID"
+    export TMPDIR="$GSBM_SCRATCH_DIR" TMP="$GSBM_SCRATCH_DIR" TEMP="$GSBM_SCRATCH_DIR"
+    export XDG_CACHE_HOME="$scratch/cache" PYTHONPYCACHEPREFIX="$scratch/pycache"
+    export TRITON_CACHE_DIR="$scratch/triton" CUDA_CACHE_PATH="$scratch/cuda-cache"
+    export TORCHINDUCTOR_CACHE_DIR="$scratch/inductor" TORCHINDUCTOR_COMPILE_THREADS=1
+    mkdir -p "$GSBM_SCRATCH_DIR" "$XDG_CACHE_HOME" "$PYTHONPYCACHEPREFIX" \
+        "$TRITON_CACHE_DIR" "$CUDA_CACHE_PATH" "$TORCHINDUCTOR_CACHE_DIR"
+    source scripts/mri_common.sh
+    gsbm_environment
+}

@@ -19,6 +19,8 @@ from PIL import Image
 from torch.nn import functional as F
 from torch.utils.data import Dataset
 
+from .mri_transforms import transform_volume
+
 
 SIDECAR = ".mri_sequence_positions.json"
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
@@ -459,7 +461,7 @@ def upsample_xy_patch(plane: np.ndarray, y0: int, x0: int, height: int, width: i
 class PairedMRIPatchDataset(Dataset):
     def __init__(self, root_lq, root_hq, split, scale=4, patch_size=(5, 128, 128),
                  samples_per_volume=32, seed=42, cases=None, samples_per_epoch=None,
-                 return_base: bool = True, fast_trusted: bool = False, **index_options):
+                 return_base: bool = True, fast_trusted: bool = False, augment: bool = False, **index_options):
         if split not in {"train", "val", "test"}:
             raise ValueError("MRI split must be train, val, or test")
         if (len(patch_size) != 3 or any(not isinstance(size, int) or size < 1 for size in patch_size)
@@ -469,6 +471,11 @@ class PairedMRIPatchDataset(Dataset):
             raise ValueError("samples_per_volume must be positive and seed must be nonnegative")
         if samples_per_epoch is not None and (not isinstance(samples_per_epoch, int) or samples_per_epoch < 1):
             raise ValueError("samples_per_epoch must be a positive integer")
+        if type(augment) is not bool:
+            raise ValueError("MRI augment must be a boolean")
+        self.augment = augment and split == "train"
+        if self.augment and patch_size[-2] != patch_size[-1]:
+            raise ValueError("MRI rotation augmentation requires square XY patches")
         self.all_cases = list(cases) if cases is not None else index_cases(root_lq, root_hq, scale, **index_options)
         self.cases = []
         self.skipped_cases = []
@@ -544,4 +551,9 @@ class PairedMRIPatchDataset(Dataset):
         item = {"hr": hr, "lr": lr, "id": case.id}
         if self.return_base:
             item.update(base=torch.stack(base_frames).unsqueeze(0), mask=torch.zeros_like(hr))
+        if self.augment:
+            k = int(rng.integers(4))
+            flip_x, flip_y, flip_z = map(bool, rng.integers(2, size=3))
+            for field in ("hr", "lr", "base", "mask") if self.return_base else ("hr", "lr"):
+                item[field] = transform_volume(item[field], k, flip_x=flip_x, flip_y=flip_y, flip_z=flip_z)
         return item

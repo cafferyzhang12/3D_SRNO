@@ -18,7 +18,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 from .datasets import training_data
 from .distributed import initialize_distributed
-from .mri_v2 import V2Objective, make_model, soft_pareto, inference_predictor
+from .mri_v2 import V2Objective, is_isohat, make_model, soft_pareto, inference_predictor
 from .runtime import atomic_save, fingerprint, read_config, project_path, load_checkpoint, setup
 from .training_state import ModelEMA, warmup_cosine
 
@@ -91,7 +91,9 @@ def _compile_backbone(model, settings, context, stack):
         stack.enter_context(dynamo_config.patch(suppress_errors=True))
         threads = int(os.environ.get("TORCHINDUCTOR_COMPILE_THREADS", "1"))
         stack.enter_context(inductor_config.patch(compile_threads=threads))
-        modules = (model, model.lr_encoder, model.refinement)
+        modules = (model, model.refinement)
+        if not hasattr(model, 'atlas_codec'):
+            modules = (model, model.lr_encoder, model.refinement)
         compiled = [torch.compile(module.forward) for module in modules]
     except (AttributeError, ImportError, RuntimeError, ValueError) as exc:
         if context.is_main:
@@ -102,9 +104,86 @@ def _compile_backbone(model, settings, context, stack):
 
 
 def geometry_contract(cfg, digest):
-    return dict(manifest=digest, base=cfg['base_interpolation'],
+    contract = dict(manifest=digest, base=cfg['base_interpolation'],
         whitening=cfg.get('use_band_whitening',True),patch=cfg['data']['patch_size'],
         atlas=cfg.get('jetatlas'),atlas_weight=cfg.get('atlas_weight',0),seed=cfg['train']['seed'])
+    if is_isohat(cfg):
+        contract.update(state_codec=cfg['model'].get('state_codec','pixel_unshuffle'),
+                        atlas_codec='haar', geometry_augmentation=False)
+    return contract
+
+
+@torch.no_grad()
+def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
+    from .jetatlas import _site_rows, JetAtlasRegularizer
+
+    device = torch.device(device)
+    settings = cfg.get('jetatlas',{})
+    seed = cfg['train']['seed']
+    lr_dim = int(settings.get('lr_dim',9))
+    if lr_dim not in (1,9):
+        raise ValueError('IsoHAT TRAIN geometry expects one or nine raw LR router features')
+    generator = torch.Generator().manual_seed(seed)
+    loader = DataLoader(dataset,batch_size=8,shuffle=False,num_workers=cfg['train'].get('workers',6),
+                        pin_memory=device.type=='cuda',generator=torch.Generator().manual_seed(seed))
+    total = torch.zeros(16,device=device,dtype=torch.float64)
+    squared = torch.zeros_like(total)
+    phase_sum, phase_squared = total.new_zeros(()), total.new_zeros(())
+    is_phase = cfg['model'].get('state_codec','pixel_unshuffle') == 'pixel_unshuffle'
+    use_atlas = bool(cfg.get('atlas_weight',0.))
+    patches, lows, case_ids = [], [], []
+    count = processed = 0
+    model.eval()
+    for item in loader:
+        lr = item['lr'].to(device,non_blocking=True)
+        hr = item['hr'].to(device,non_blocking=True)
+        residual = hr-model.prepare_base(lr)
+        coeff = model.atlas_codec.encode(residual)
+        haar = coeff.double()
+        axes = (0,2,3,4)
+        total += haar.sum(axes)
+        squared += haar.square().sum(axes)
+        if is_phase:
+            # PixelUnshuffle permutes residual pixels. Sharing moments avoids
+            # scaling otherwise equivalent subpixel phases differently.
+            physical = residual.double()
+            phase_sum += physical.sum()
+            phase_squared += physical.square().sum()
+        count += coeff.numel()//16
+        if use_atlas:
+            grid_sites = math.prod(coeff.shape[2:])
+            locations = torch.stack([torch.randperm(grid_sites,generator=generator)[:settings.get('sites_per_case',64)]
+                                     for _ in range(len(lr))]).to(device)
+            patches.append(_site_rows(coeff[:,1:],locations,1).flatten(0,1).cpu())
+            lows.append(_site_rows(lr,locations,int(lr_dim==9)).flatten(0,1).cpu())
+            case_ids.extend(case for case in item['id'] for _ in range(locations.shape[1]))
+        processed += len(lr)
+        if processed % 104 == 8 or processed == len(dataset):
+            print(json.dumps({'TRAIN_bank_patches':processed,'total':len(dataset)}),flush=True)
+    if not count:
+        raise ValueError('No usable TRAIN patches for geometry')
+    mean = total/count
+    std = (squared/count-mean.square()).clamp_min(1.e-8).sqrt().float().cpu()
+    mean = mean.float().cpu()
+    if is_phase:
+        state_mean = phase_sum/(16*count)
+        state_std = (phase_squared/(16*count)-state_mean.square()).clamp_min(1.e-8).sqrt()
+        state_mean = state_mean.float().cpu().repeat(16)
+        state_std = state_std.float().cpu().repeat(16)
+    else:
+        state_mean,state_std = mean,std
+    contract = geometry_contract(cfg,digest)
+    stats = dict(mean=mean,std=std,state_mean=state_mean,state_std=state_std,
+                 identity={'split':'train',**contract},coefficient_count=count)
+    model.set_band_statistics(stats)
+    atlas = None
+    if use_atlas:
+        rows = torch.cat(patches)
+        if cfg.get('use_band_whitening',True):
+            rows = (rows-mean[1:].repeat_interleave(9))/(std[1:].repeat_interleave(9)+1.e-6)
+        atlas = JetAtlasRegularizer.fit_from_bank(rows,case_ids,settings,
+                                                lr_features=torch.cat(lows),split='train')
+    return dict(statistics=stats,jetatlas=None if atlas is None else atlas.payload(),manifest=digest,contract=contract)
 
 
 def prepare_train_geometry(model, dataset, cfg, device, digest):
@@ -113,9 +192,13 @@ def prepare_train_geometry(model, dataset, cfg, device, digest):
     if dataset.split != 'train':
         raise ValueError('Only TRAIN may fit whitening/PCA/router/atlas')
     ds = copy.copy(dataset)
+    if hasattr(ds,'augment'):
+        ds.augment = False
     ds.samples_per_epoch = None
     ds.samples_per_volume = cfg.get('jetatlas',{}).get('patches_per_case',1)
     ds.set_epoch(0)
+    if is_isohat(cfg):
+        return _prepare_isohat_geometry(model,ds,cfg,device,digest)
     count, total, squared = 0, torch.zeros(16,dtype=torch.float64), torch.zeros(16,dtype=torch.float64)
     # Store selected coefficient neighborhoods before whitening; fold PCA is fitted later.
     patches, lows, cases = [], [], []
@@ -167,6 +250,11 @@ def validate(model, cases, cfg, context, directory, atlas=None, extractors=None,
     from .mri_perceptual import FeatureMoments, consume_case, frechet_distance, load_extractors
     from .mri_v2_diagnostics import textured_region_ssim
     from .mri_v2_losses import local_moments
+    predictor = inference_predictor(model,cfg,atlas,steps)
+    if cfg.get('tta_mode','none') != 'none':
+        from .mri_transforms import ensemble_predictor
+        predictor = ensemble_predictor(predictor,cfg['tta_mode'])
+    scratch = os.environ.get('GSBM_SCRATCH_DIR') or directory
     paired, features = extractors or load_extractors(project_path(cfg['perceptual']['weights_dir']),context.device)
     predicted, reference = FeatureMoments(), FeatureMoments()
     totals = np.zeros(9,dtype=np.float64)
@@ -174,11 +262,11 @@ def validate(model, cases, cfg, context, directory, atlas=None, extractors=None,
     error = None
     try:
         for case in cases[context.rank::context.world_size]:
-            with tempfile.TemporaryDirectory(dir=directory) as temp:
+            with tempfile.TemporaryDirectory(dir=scratch) as temp:
                 folder = Path(temp)/'case'
                 _, row = _infer_case(case,folder,model,None,cfg,context.device,
                     cfg['train']['validation_seed'],steps or cfg['sampling']['steps'],1,
-                    volume_predictor=inference_predictor(model,cfg,atlas,steps))
+                    volume_predictor=predictor)
                 diagnostics = np.zeros(4, dtype=np.float64)
 
                 def observe(prediction, truth):
@@ -229,6 +317,7 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
     from .mri_perceptual import load_extractors
     cfg = read_config(config)
     settings = cfg['train']
+    isohat = is_isohat(cfg)
     if evaluate and resume is None:
         raise ValueError('--evaluate requires --resume with a frozen checkpoint')
     for key, default, minimum in (
@@ -275,6 +364,11 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                 run_dir/'final_val.json',json_file=True))
             return metrics
         bank_path = run_dir/'train_geometry.pt'
+        if isohat:
+            if settings.get('geometry_cache'):
+                bank_path = project_path(settings['geometry_cache'])
+            elif os.environ.get('GSBM_SCRATCH_DIR'):
+                bank_path = Path(os.environ['GSBM_SCRATCH_DIR'])/'train_geometry.pt'
         def prepare():
             if bank_path.exists():
                 bank = load_checkpoint(bank_path)
@@ -362,6 +456,8 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                 names, sums, batches = progress['names'],progress['sums'].to(context.device),progress['batches']
             report_start, report_batches = time.perf_counter(), 0
             for index,batch in enumerate(loader,start=next_batch):
+                if isohat:
+                    objective.set_epoch(epoch + index/epoch_batches)
                 final = (index+1) % accumulation == 0 or index+1 == epoch_batches
                 sync = wrapped.no_sync() if context.is_distributed and not final else nullcontext()
                 with sync:
@@ -402,7 +498,11 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
             if _should_validate(epoch,settings):
                 metrics, records = validate(ema.model,val.all_cases,cfg,context,run_dir,atlas,(paired,features))
                 eligible, score = soft_pareto(metrics,settings['baseline_psnr'],settings.get('psnr_tolerance',.5))
-                improved = eligible and (best is None or score>best)
+                if isohat:
+                    # A completed run always has a VAL-selected checkpoint.
+                    # Eligible candidates take priority over the fallback.
+                    score = (eligible,*score)
+                improved = (isohat or eligible) and (best is None or score>best)
                 if improved:
                     best = score
             reduced = context.sum([*sums.tolist(),batches])

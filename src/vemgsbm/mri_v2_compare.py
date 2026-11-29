@@ -1,21 +1,26 @@
-"""Paired whole-VAL online/offline atlas evaluation of one frozen exp3 weight."""
+"""Whole-case VAL comparison of offline, online-atlas and TTA inference."""
 import argparse
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
+import tempfile
 
 from .distributed import initialize_distributed
 from .jetatlas import JetAtlasRegularizer
 from .mri_inventory import load_inventory
 from .mri_perceptual import load_extractors
+from .mri_transforms import TTA_MODES
 from .mri_v2_train import validate
 from .runtime import atomic_save, build_models, fingerprint, load_checkpoint, project_path, setup
 
 
-def comparison_configs(checkpoint):
+def comparison_configs(checkpoint, tta_mode="none"):
     cfg=checkpoint['config']
+    if tta_mode not in TTA_MODES:
+        raise ValueError(f"Invalid MRI TTA mode {tta_mode!r}. Expected one of {TTA_MODES}.")
     if (checkpoint.get('format_version')!=6 or checkpoint.get('next_batch',0) or cfg.get('online_atlas',False)
         or not cfg.get('frequency_split') or not cfg.get('atlas_weight',0)
         or checkpoint.get('jetatlas') is None or checkpoint.get('jetatlas_state') is None):
@@ -23,9 +28,19 @@ def comparison_configs(checkpoint):
     if 'test' in cfg['data']:
         raise ValueError('Paired development evaluation accepts TRAIN/VAL contracts only')
     offline=copy.deepcopy(cfg)
-    online=copy.deepcopy(cfg)
+    offline.pop('tta_mode', None)
+    online=copy.deepcopy(offline)
     online['online_atlas']=True
-    return {'offline':offline,'online':online}
+    if tta_mode == "none":
+        return {'offline':offline,'online':online}
+    if cfg['sampling'].get('sampler_type', 'ode') != 'ode':
+        raise ValueError("MRI TTA comparison requires deterministic ODE inference")
+    offline_tta=copy.deepcopy(offline)
+    offline_tta['tta_mode']=tta_mode
+    online_tta=copy.deepcopy(online)
+    online_tta['tta_mode']=tta_mode
+    return {'offline':offline,'online_atlas':online,
+            f'offline_tta_{tta_mode}':offline_tta,f'online_atlas_tta_{tta_mode}':online_tta}
 
 
 def verify_identity(checkpoint,identity):
@@ -36,7 +51,12 @@ def verify_identity(checkpoint,identity):
         raise ValueError('Paired VAL inventory differs from training identity')
 
 
-def run(checkpoint,inventory,output,device='auto'):
+def _metric_delta(current,reference):
+    return {key:current[key]-reference[key] for key in
+            ('psnr','ssim','lpips','fid','local_variance_ratio','textured_region_ssim')}
+
+
+def run(checkpoint,inventory,output,device='auto',*,tta_mode="none"):
     context=initialize_distributed(device)
     output=project_path(output)
     source=project_path(checkpoint)
@@ -45,13 +65,17 @@ def run(checkpoint,inventory,output,device='auto'):
         def freeze():
             output.mkdir(parents=True,exist_ok=False)
             frozen=output/'checkpoint.pt'
-            shutil.copyfile(source,frozen)
-            if fingerprint(frozen)!=source_hash:
-                raise RuntimeError('Checkpoint changed while freezing; no comparison performed')
+            with tempfile.TemporaryDirectory(prefix="mri-val-checkpoint-",
+                                             dir=os.environ.get("GSBM_SCRATCH_DIR", output)) as scratch:
+                temporary=Path(scratch)/frozen.name
+                shutil.copyfile(source,temporary)
+                if fingerprint(temporary)!=source_hash:
+                    raise RuntimeError('Checkpoint changed while freezing; no comparison performed')
+                temporary.replace(frozen)
             return str(frozen)
         frozen=Path(context.main_call(freeze,broadcast_result=True))
         ck=load_checkpoint(frozen)
-        variants=comparison_configs(ck)
+        variants=comparison_configs(ck,tta_mode)
         cfg=variants['offline']
         cases,identity=load_inventory(inventory,cfg['data'],('val',))
         verify_identity(ck,identity)
@@ -65,7 +89,8 @@ def run(checkpoint,inventory,output,device='auto'):
             selection='offline_VAL_best' if source.name=='best.pt' else 'explicit_checkpoint_or_last_fallback',
             online_metrics_reselect_weights=False,
             inventory_sha256=fingerprint(project_path(inventory)),test_used=False,
-            sampling=cfg['sampling'],validation_seed=cfg['train']['validation_seed'],world_size=context.world_size)
+            sampling=cfg['sampling'],validation_seed=cfg['train']['validation_seed'],world_size=context.world_size,
+            tta_mode=tta_mode)
         context.main_call(lambda:atomic_save(manifest,output/'evaluation_identity.json',json_file=True))
         results={}
         for name,candidate in variants.items():
@@ -75,13 +100,20 @@ def run(checkpoint,inventory,output,device='auto'):
             metrics,records=validate(model,cases['val'],candidate,context,folder,atlas,extractors)
             results[name]=metrics
             context.main_call(lambda:atomic_save(dict(checkpoint_sha256=source_hash,
-                online_atlas=candidate['online_atlas'],metrics=metrics,cases=records),folder/'val.json',json_file=True))
+                online_atlas=candidate['online_atlas'],tta_mode=candidate.get('tta_mode','none'),
+                metrics=metrics,cases=records),folder/'val.json',json_file=True))
             if context.is_main:print(json.dumps(dict(variant=name,checkpoint_sha256=source_hash,**metrics)),flush=True)
             if context.main_call(lambda:fingerprint(frozen),broadcast_result=True)!=source_hash:
                 raise RuntimeError('Frozen weights changed between evaluations')
-        delta={key:results['online'][key]-results['offline'][key] for key in
-            ('psnr','ssim','lpips','fid','local_variance_ratio','textured_region_ssim')}
-        report=dict(identity=manifest,results=results,online_minus_offline=delta)
+        online_name='online' if tta_mode == 'none' else 'online_atlas'
+        report=dict(identity=manifest,results=results,
+                    online_minus_offline=_metric_delta(results[online_name],results['offline']))
+        if tta_mode != 'none':
+            offline_tta,online_tta=results[f'offline_tta_{tta_mode}'],results[f'online_atlas_tta_{tta_mode}']
+            report.update(
+                offline_tta_minus_offline=_metric_delta(offline_tta,results['offline']),
+                online_tta_minus_online_atlas=_metric_delta(online_tta,results[online_name]),
+                online_tta_minus_offline_tta=_metric_delta(online_tta,offline_tta))
         context.main_call(lambda:atomic_save(report,output/'comparison.json',json_file=True))
         return report
     finally:
@@ -92,4 +124,5 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--checkpoint',required=True);p.add_argument('--case-inventory',required=True)
     p.add_argument('--output',required=True);p.add_argument('--device',default='auto')
-    a=p.parse_args();run(a.checkpoint,a.case_inventory,a.output,a.device)
+    p.add_argument('--tta-mode',choices=TTA_MODES,default="none")
+    a=p.parse_args();run(a.checkpoint,a.case_inventory,a.output,a.device,tta_mode=a.tta_mode)

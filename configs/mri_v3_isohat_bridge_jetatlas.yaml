@@ -1,0 +1,107 @@
+mode: haar_bridge
+predict_target: x1
+data:
+  kind: paired_mri_png
+  degradation: paired_xy
+  scale: 4
+  patch_size: [7, 256, 256]
+  augment: true
+  channel_policy: identical_rgb_to_gray
+  scan_workers: 4
+  train:
+    root_lq: data/MRI_SR/train/LQ/X4_png
+    root_hq: data/MRI_SR/train/HQ_png
+  val:
+    root_lq: data/MRI_SR/val_small/LQ/X4_png
+    root_hq: data/MRI_SR/val_small/HQ_png
+base_interpolation: bicubic
+sigma_0: 0.0
+sigma_bridge: 0.0
+frequency_split: true
+use_band_whitening: true
+model:
+  architecture: IsoHATBridge25D
+  dim: 128
+  groups: 6
+  heads: 4
+  window_size: 16
+  state_codec: pixel_unshuffle
+  refine_width: 48
+  gradient_checkpointing: 3
+  refinement_chunk: 4
+train:
+  epochs: 35
+  schedule_epochs: 35
+  warmup_epochs: 2
+  bridge_warmup_epochs: 2
+  atlas_warmup_epochs: 5
+  batch_size: 32
+  accumulation_steps: 1
+  train_samples: 1
+  val_samples: 1
+  samples_per_epoch: 262144
+  val_samples_per_epoch: 256
+  learning_rate: 0.00025
+  min_lr_ratio: 0.02
+  workers: 6
+  threads: 4
+  seed: 42
+  validation_seed: 42
+  clip_grad_norm: 1.0
+  ema_decay: 0.999
+  amp_dtype: bfloat16
+  compile: true
+  bridge_weight: 0.5
+  noise_weight: 0.0
+  rollout_weight: 0.0
+  val_every_epochs: 2
+  val_final_epochs: 7
+  save_every_updates: 500
+  report_every_updates: 32
+  selection_metric: ssim_soft_pareto
+  baseline_psnr: 32.61449
+  psnr_tolerance: 0.5
+loss:
+  charbonnier: 1.0
+  ssim: 0.8
+  msssim: 0.15
+  grad_l1: 0.1
+  fft_complex: 0.01
+  fft_log: 0.0
+  local_std: 0.0
+  lpips: 0.0
+sampling:
+  steps: 2
+  sampler_type: ode
+  solver: euler
+  readout: endpoint
+  temperature: 0.0
+  tile_batch: 2
+  sigma: 0.0
+  inference_sigma: 0.0
+path:
+  sigma: 0.0
+perceptual:
+  weights_dir: cache/perceptual/torch
+  batch_size: 8
+jetatlas:
+  folds: 5
+  centers: 512
+  dim: 8
+  pca_dim: 48
+  neighbors: 256
+  normal_rank: 8
+  blend_gamma: 0.5
+  patches_per_case: 1
+  sites_per_case: 64
+  loss_sites_per_patch: 128
+  lambda_normal: 1.0
+  lambda_tangent: 0.05
+  neighbor_weight: 0.1
+  potential_weight: 0.02
+  router_weight: 0.05
+  lr_dim: 9
+atlas_weight: 0.02
+online_atlas: false
+inference_variant: endpoint_safe
+run_dir: runs/mri/v3/isohat_bridge_jetatlas

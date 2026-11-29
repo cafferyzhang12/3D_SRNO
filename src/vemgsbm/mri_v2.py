@@ -6,7 +6,11 @@ from torch import nn
 
 
 def is_v2(cfg):
-    return cfg.get('model', {}).get('architecture') == 'HybridWaveletNAFNet25D'
+    return cfg.get('model', {}).get('architecture') in ('HybridWaveletNAFNet25D', 'IsoHATBridge25D')
+
+
+def is_isohat(cfg):
+    return cfg.get('model', {}).get('architecture') == 'IsoHATBridge25D'
 
 
 def validate_config(cfg):
@@ -35,6 +39,17 @@ def validate_config(cfg):
         weight = train.get(key, 0.)
         if not math.isfinite(weight) or weight < 0:
             raise ValueError(f'Invalid {key}')
+    if is_isohat(cfg):
+        for key in ('bridge_warmup_epochs', 'atlas_warmup_epochs'):
+            value = train.get(key, 0)
+            if type(value) is not int or value < 0:
+                raise ValueError(f'{key} must be a nonnegative integer')
+        if (cfg.get('sigma_bridge', 0.) != 0. or sampling.get('sampler_type', 'ode') != 'ode'
+                or sampling.get('temperature', 0.) or train.get('noise_weight', 0.)
+                or train.get('rollout_weight', 0.)):
+            raise ValueError('IsoHAT requires the zero-noise conditional bridge')
+        if not cfg.get('frequency_split', True):
+            raise ValueError('IsoHAT requires its residual bridge')
     if train.get('rollout_weight', 0.):
         steps = train.get('rollout_steps', 3)
         if not 0 < train.get('rollout_fraction', .25) <= 1 or type(steps) is not int or steps < 2:
@@ -49,11 +64,15 @@ def validate_config(cfg):
 
 
 def make_model(cfg):
-    from .hybrid import HybridWaveletNAFNet25D
+    from . import hybrid
     model = dict(cfg['model'])
-    model.pop('architecture')
+    architecture = model.pop('architecture')
     sampling = cfg['sampling']
-    result = HybridWaveletNAFNet25D(**model, sigma_bridge=cfg.get('sigma_bridge', 0.),
+    if architecture == 'IsoHATBridge25D':
+        model_type = hybrid.IsoHATBridge25D
+    else:
+        model_type = hybrid.HybridWaveletNAFNet25D
+    result = model_type(**model, sigma_bridge=cfg.get('sigma_bridge', 0.),
         frequency_split=cfg.get('frequency_split',True),
         use_band_whitening=cfg.get('use_band_whitening',True),
         sampler_type=sampling.get('sampler_type', 'ode'), solver=sampling.get('solver', 'heun'),
@@ -85,9 +104,66 @@ class V2Objective(nn.Module):
         self.noise_weight = train.get('noise_weight', 0.) if model.sigma_bridge else 0.
         self.rollout_weight = train.get('rollout_weight', 0.) if model.frequency_split else 0.
         self.atlas_weight = cfg.get('atlas_weight', 0.)
-        self.model.epsilon.requires_grad_(bool(self.noise_weight))
-        self.has_unused_parameters = atlas is not None and not self.atlas_weight and any(
-            parameter.requires_grad for parameter in atlas.parameters())
+        self.isohat = is_isohat(cfg)
+        self.bridge_warmup = train.get('bridge_warmup_epochs', 0)
+        self.atlas_warmup = train.get('atlas_warmup_epochs', 0)
+        self.set_epoch(0)
+        if not self.isohat:
+            self.model.epsilon.requires_grad_(bool(self.noise_weight))
+        self.has_unused_parameters = (atlas is not None
+            and (not self.atlas_weight or self.isohat and bool(self.atlas_warmup))
+            and any(parameter.requires_grad for parameter in atlas.parameters()))
+
+    def set_epoch(self, epoch):
+        """Apply linear loss-weight ramps at a fractional, zero-based epoch."""
+        if not math.isfinite(epoch) or epoch < 0:
+            raise ValueError('Curriculum epoch must be finite and nonnegative')
+        self.bridge_scale = self.bridge_weight * (min(1., epoch/self.bridge_warmup) if self.bridge_warmup else 1.)
+        self.atlas_scale = self.atlas_weight * (min(1., epoch/self.atlas_warmup) if self.atlas_warmup else 1.)
+
+    def _isohat_forward(self, lr, hr, case_ids, base, condition):
+        from .frequency_bridge import sample_frequency_bridge
+
+        model = self.model
+        with torch.no_grad(), torch.autocast(lr.device.type, enabled=False):
+            target = model.normalize_state(model.codec.encode(hr-base))
+        start, features = model(torch.zeros_like(target), condition, 0.,
+                                predict_noise=False, trusted_time=True)
+        start_terms = self.reconstruction(model.decode_prediction(
+            start, base, condition, bridge_features=features), hr)
+        loss = start_terms.pop('loss')
+        terms = {f'start_{key}': value for key, value in start_terms.items()}
+        zero = loss.new_zeros(())
+        terms.update({f'bridge_{key}': zero for key in start_terms})
+        terms.update(bridge_scale=zero.new_tensor(self.bridge_scale), atlas_scale=zero.new_tensor(self.atlas_scale))
+        endpoint = start
+        anchor = .5
+        if self.bridge_scale:
+            state, time, _ = sample_frequency_bridge(target)
+            endpoint, features = model(state, condition, time, predict_noise=False, trusted_time=True)
+            bridge_terms = self.reconstruction(model.decode_prediction(
+                endpoint, base, condition, bridge_features=features), hr)
+            loss = loss + self.bridge_scale*bridge_terms.pop('loss')
+            terms.update({f'bridge_{key}': value for key, value in bridge_terms.items()})
+            anchor = time[:, None, None, None, None]
+
+        if self.atlas_weight:
+            if self.atlas is None or case_ids is None:
+                raise ValueError('TRAIN geometry requires cross-fitted atlas and case IDs')
+            terms.update({key: zero for key in ('jet_asym', 'jet_neighbor', 'jet_potential', 'router_kl',
+                                                'jet_query_sites')})
+            if self.atlas_scale:
+                # The phase-packed bridge has no LL channel. Fit/query geometry
+                # in a separately whitened physical Haar basis.
+                with torch.autocast(lr.device.type, enabled=False):
+                    geometry = self.atlas(
+                        model.to_atlas_coefficients(endpoint.float()), model.to_atlas_coefficients(target),
+                        case_ids, lr_features=lr,
+                        state=model.to_atlas_coefficients(anchor*endpoint.float()), reference=hr)
+                loss = loss + self.atlas_scale*geometry.pop('loss')
+                terms.update(geometry)
+        terms['loss'] = loss
+        return terms
 
     def _bridge_supervision(self, clean, target_coefficients, prefix, terms):
         model = self.model
@@ -107,6 +183,8 @@ class V2Objective(nn.Module):
         m = self.model
         base = m.prepare_base(lr)
         condition = m.lr_encoder(lr)
+        if self.isohat:
+            return self._isohat_forward(lr, hr, case_ids, base, condition)
         with torch.no_grad(), torch.autocast(lr.device.type, enabled=False):
             target_coefficients = m.codec.encode(hr-base)
             target = m.normalize_haar(target_coefficients)

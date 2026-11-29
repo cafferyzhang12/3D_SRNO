@@ -54,7 +54,8 @@ def training_data(cfg, case_inventory=None, *, return_base=True, fast_trusted=Fa
                 scale=data["scale"], patch_size=tuple(data["patch_size"]),
                 samples_per_volume=cfg["train"]["train_samples" if split == "train" else "val_samples"],
                 samples_per_epoch=cfg["train"].get(budget_key), seed=seed, cases=cases[split],
-                return_base=return_base, fast_trusted=fast_trusted and split == "train")
+                return_base=return_base, fast_trusted=fast_trusted and split == "train",
+                augment=data.get("augment", False))
             print(json.dumps({"split": split, "epoch_patches": len(dataset),
                               "skipped_cases": dataset.skipped_cases}), flush=True)
             datasets.append(dataset)

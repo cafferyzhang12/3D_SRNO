@@ -210,7 +210,11 @@ def setup(seed, device_name="auto", threads=4):
 def atomic_save(value, path, *, json_file=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    scratch = os.environ.get("GSBM_SCRATCH_DIR")
+    temporary_dir = Path(scratch) if scratch else path.parent
+    if scratch and temporary_dir.stat().st_dev != path.parent.stat().st_dev:
+        raise ValueError("GSBM_SCRATCH_DIR must share the output filesystem for atomic saving")
+    handle, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=temporary_dir)
     os.close(handle)
     try:
         if json_file:

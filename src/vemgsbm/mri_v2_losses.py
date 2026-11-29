@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
 
 import torch
 from torch import nn
@@ -13,7 +12,7 @@ from .mri_metrics import mean_xy_ssim
 
 
 DEFAULT_WEIGHTS = dict(charbonnier=1., ssim=.5, msssim=.1,
-                       fft_log=.005, fft_complex=.02, local_std=.03, lpips=0.)
+                       fft_log=.005, fft_complex=.02, local_std=.03, lpips=0., grad_l1=0.)
 
 
 def _validate_pair(prediction, reference):
@@ -134,6 +133,10 @@ class ReconstructionLoss(nn.Module):
         if not math.isfinite(self.epsilon) or self.epsilon <= 0:
             raise ValueError("Invalid loss epsilon")
         self.lpips_model = lpips_model
+        if self.weights["grad_l1"]:
+            horizontal = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]])
+            self.register_buffer("sobel", torch.stack((horizontal, horizontal.T))[:, None] / 8,
+                                 persistent=False)
         if self.weights["lpips"] and lpips_model is None:
             raise ValueError("Nonzero LPIPS loss requires an explicitly loaded pretrained model")
         if lpips_model is not None:
@@ -149,6 +152,11 @@ class ReconstructionLoss(nn.Module):
             terms = {}
             terms["charbonnier"] = (((p-r).square()+self.epsilon**2).sqrt().mean()-self.epsilon
                                     if self.weights["charbonnier"] else zero)
+            if self.weights["grad_l1"]:
+                # Sobel is linear, so filtering the residual needs just one
+                # convolution for both images and both in-plane derivatives.
+                edge_error = F.conv2d(image_planes(p-r), self.sobel.to(p))
+                terms["grad_l1"] = (edge_error.square()+self.epsilon**2).sqrt().mean()-self.epsilon
             terms.update(ssim=zero, msssim=zero, local_std=zero)
             structure_loss = bool(self.weights["ssim"] or self.weights["msssim"])
             if structure_loss or self.weights["local_std"]:

@@ -92,13 +92,16 @@ def frequency_velocity(state, endpoint, epsilon, time, sigma_max=0., *,
 def integrate_frequency_bridge(predict, initial, steps=8, *, sigma_max=0.,
                                sampler_type="ode", solver="heun", temperature=0.,
                                generator=None, noise_steps=None, curvature=None,
-                               shrink=None, return_prefix=False, time_min=1.e-3):
+                               shrink=None, return_prefix=False, time_min=1.e-3,
+                               return_aux=False, preserve_ll=True):
     """Integrate the conditional flow and finish with a direct endpoint readout.
 
     Time integration ends before one, followed by a division-free endpoint
     prediction. The deterministic path starts at zero time. The Gaussian mode
     starts at ``time_min`` to keep its score correction away from singularities.
     A sampled interior initial state can be used for generative Gaussian flow.
+    Phase-packed deterministic states can keep the full correction with
+    ``preserve_ll=False`` when the shrinkage itself preserves physical Haar LL.
     """
     _sigma(sigma_max)
     if type(steps) is not int or steps < 1 or initial.ndim != 5 or initial.shape[1] != 16:
@@ -113,6 +116,8 @@ def integrate_frequency_bridge(predict, initial, steps=8, *, sigma_max=0.,
         raise ValueError("Initial state must be finite")
     if noise_steps is not None and len(noise_steps) != steps-1:
         raise ValueError("Expected steps-1 integration noise tensors")
+    if sigma_max and not preserve_ll:
+        raise ValueError("Noisy frequency bridges require a Haar LL channel")
     state = initial
     start = time_min if sigma_max else 0.
     dt = (1-2*start)/steps
@@ -153,7 +158,7 @@ def integrate_frequency_bridge(predict, initial, steps=8, *, sigma_max=0.,
         ll = (t+dt)*clean[:, :1] if sigma_max else proposal[:, :1]
         if shrink is not None:
             proposal = shrink(proposal, t+dt)
-        if sigma_max or shrink is not None:
+        if sigma_max or (shrink is not None and preserve_ll):
             proposal = torch.cat((ll, proposal[:, 1:]), 1)
         if sigma_max and not torch.isfinite(proposal).all():
             raise FloatingPointError("Nonfinite frequency bridge trajectory")
@@ -163,10 +168,10 @@ def integrate_frequency_bridge(predict, initial, steps=8, *, sigma_max=0.,
         if not torch.isfinite(state).all():
             raise FloatingPointError("Nonfinite frequency bridge trajectory")
         return state.detach(), last_t
-    clean, _ = predict(state, last_t)
+    clean, auxiliary = predict(state, last_t)
     if shrink is not None:
         shrunk = shrink(clean, 1.)
-        clean = torch.cat((clean[:, :1], shrunk[:, 1:]), 1)
+        clean = torch.cat((clean[:, :1], shrunk[:, 1:]), 1) if preserve_ll else shrunk
     if not torch.isfinite(clean).all():
         raise FloatingPointError("Nonfinite frequency bridge endpoint")
-    return clean
+    return (clean, auxiliary) if return_aux else clean

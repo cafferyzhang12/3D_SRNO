@@ -1,0 +1,19 @@
+#!/bin/bash
+#SBATCH --qos=high
+#SBATCH --partition=GPUA800,GPUA800S,GPUA800L
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:4
+#SBATCH --cpus-per-task=24
+#SBATCH --time=03:00:00
+#SBATCH --job-name=mri-v3-isohat-gate
+set -euo pipefail
+cd "${GSBM_PROJECT_ROOT:-$SLURM_SUBMIT_DIR}"
+source scripts/mri_v3_cluster.sh
+mri_v3_environment
+: "${MRI_CASE_INVENTORY:?}" "${MRI_PERCEPTUAL_WEIGHTS:?}"
+timeout 12m "$GSBM_PYTHON" -m pytest -q --basetemp "$GSBM_SCRATCH_DIR/pytest" -p no:cacheprovider \
+    --junitxml "$MRI_V3_SCRATCH/pytest.xml"
+"$GSBM_PYTHON" tools/mri_v3_preflight.py --config configs/mri_v3_isohat_bridge_jetatlas.yaml \
+    --inventory "$MRI_CASE_INVENTORY" --scratch "$MRI_V3_SCRATCH" \
+    --run-dir "$MRI_V3_RUN_DIR" --weights "$MRI_PERCEPTUAL_WEIGHTS"

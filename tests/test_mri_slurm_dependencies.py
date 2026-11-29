@@ -18,7 +18,7 @@ def scheduler(tmp_path):
     scripts.mkdir()
     source = Path(__file__).resolve().parents[1]/"scripts"
     for p in ("submit_mri_haar.sh", "submit_mri_haar_study.sh", "submit_mri_confirmation.sh",
-              "submit_mri_v2_ablation.sh", "mri_slurm_dependencies.sh"):
+              "submit_mri_v2_ablation.sh", "submit_mri_v3_isohat.sh", "mri_slurm_dependencies.sh"):
         shutil.copyfile(source/p, scripts/p)
         subprocess.run([bash,"-n",f"scripts/{p}"], cwd=tmp_path,check=True)
     db = tmp_path/"db"
@@ -122,6 +122,22 @@ def test_v2_training_arms_run_independently_after_gate(scheduler, tmp_path):
     assert "--dependency=afterok:601 " in submitted[3]
     assert "--dependency=afterok:604 " in submitted[4]
     assert "--dependency=afterok:603:605 " in submitted[5]
+
+
+def test_isohat_submits_one_training_and_one_dependent_evaluation(scheduler, tmp_path):
+    run, db = scheduler
+    stage = tmp_path / "tmp" / "isohat"
+    stage.mkdir(parents=True)
+    for name in ("selected.json", "formal.yaml"):
+        (stage / name).write_text("{}\n", encoding="utf-8")
+    args = dict(RUN_ID="isohat", MRI_V3_SCRATCH="tmp/isohat")
+    failed = run("bash scripts/submit_mri_v3_isohat.sh", MRI_V3_GATE_JOB="102", **args)
+    assert failed.returncode and not (db / "submitted").exists()
+    result = run("bash scripts/submit_mri_v3_isohat.sh", MRI_V3_GATE_JOB="100", **args)
+    assert result.returncode == 0, result.stderr
+    train, evaluation = (db / "submitted").read_text().splitlines()
+    assert "scripts/mri_v3_train.sbatch" in train and "--dependency" not in train
+    assert "--dependency=afterok:601 " in evaluation and "scripts/mri_v3_eval.sbatch" in evaluation
 
 
 def test_real_submitters_use_live_dependencies(scheduler,tmp_path):

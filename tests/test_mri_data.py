@@ -11,6 +11,7 @@ from PIL import Image
 from vemgsbm.mri_data import (SIDECAR, PairedMRIPatchDataset, data_fingerprint,
                               index_cases, load_case, read_plane, upsample_xy_patch, validate_case_splits)
 from vemgsbm.mri_preflight import preflight
+from vemgsbm.mri_transforms import transform_volume
 
 
 def make_case(tmp_path, name="case1", count=7, scale=2, indices=None, bits=8, rgb=False):
@@ -66,6 +67,46 @@ def test_paired_xy_crop_alignment_on_nonconstant_pixels(tmp_path):
     dataset = PairedMRIPatchDataset(lq, hq, "train", scale=2, patch_size=(3, 8, 10))
     sample = dataset[5]
     torch.testing.assert_close(sample["hr"][..., ::2, ::2], sample["lr"], rtol=0, atol=0)
+
+
+def test_training_augmentation_keeps_geometric_pairs_and_is_reproducible(tmp_path):
+    from itertools import product
+
+    lq, hq = make_case(tmp_path, count=3)
+    low = np.arange(8 * 9, dtype=np.uint8).reshape(8, 9)
+    for z in range(3):
+        plane = low + z * 75
+        Image.fromarray(plane).save(lq / "case1" / f"slice{z}.png")
+        high = plane.repeat(2, axis=0).repeat(2, axis=1)
+        Image.fromarray(high).save(hq / "case1" / f"slice{z}.png")
+    cases = index_cases(lq, hq, scale=2)
+    options = dict(scale=2, patch_size=(3, 16, 16), cases=cases)
+    raw = PairedMRIPatchDataset(lq, hq, "train", **options)
+    augmented = PairedMRIPatchDataset(lq, hq, "train", augment=True, **options)
+    assert augmented.augment
+    for index in range(4):
+        expected, actual = raw[2, index], augmented[2, index]
+        assert actual["id"] == expected["id"]
+        assert torch.equal(actual["lr"], actual["hr"][..., ::2, ::2])
+        assert any(
+            all(torch.equal(actual[key], transform_volume(expected[key], k, flip_x=x, flip_y=y, flip_z=z))
+                for key in ("lr", "hr", "base", "mask"))
+            for k, x, y, z in product(range(4), (False, True), (False, True), (False, True))
+        )
+        assert torch.equal(actual["hr"], augmented[2, index]["hr"])
+
+    assert any(not torch.equal(augmented[2, i]["hr"], raw[2, i]["hr"]) for i in range(4))
+    for split in ("val", "test"):
+        evaluation = PairedMRIPatchDataset(lq, hq, split, augment=True, **options)
+        reference = PairedMRIPatchDataset(lq, hq, split, **options)
+        assert not evaluation.augment
+        assert torch.equal(evaluation[2, 3]["hr"], reference[2, 3]["hr"])
+
+
+def test_rotation_augmentation_rejects_non_square_train_batches(tmp_path):
+    lq, hq = make_case(tmp_path)
+    with pytest.raises(ValueError, match="square XY patches"):
+        PairedMRIPatchDataset(lq, hq, "train", scale=2, patch_size=(3, 8, 10), augment=True)
 
 
 @pytest.mark.parametrize("problem", ["missing_case", "missing_slice", "bad_scale", "different_bits", "ambiguous_stem"])
