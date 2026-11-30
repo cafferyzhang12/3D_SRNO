@@ -20,7 +20,7 @@ import yaml
 
 GIB = 2**30
 PEAK_LIMIT = 68 * GIB
-CANDIDATES = ((32, 3), (28, 2), (48, 4), (32, 4))
+CANDIDATES = ((32, 3), (48, 4), (28, 2), (32, 4))
 STAGES = ('dataloader_h2d', 'lr_encoder', 'bridge_head', 'pixel_refinement',
           'reconstruction_loss', 'jetatlas_regularizer', 'backward', 'optimizer_and_ema_step')
 
@@ -150,9 +150,9 @@ def rank_trial(args):
         torch.manual_seed(settings['seed'] + context.rank)
         iterator = iter(loader)
         timer = StageTimer(torch)
-        steps = 76 if args.quality else (14 if args.compiled else 3)
+        steps = 76 if args.quality else (14 if args.compiled else 4)
         tail_batch = sample.num_samples % batch_size if args.quality else 0
-        warmup = 3 if args.compiled else 1
+        warmup = 3 if args.compiled else 2
         records, losses, gradients = [], [], []
         counters = None
         with ExitStack() as stack:
@@ -299,10 +299,11 @@ def preflight(args):
         trials = [executor.submit(trial,batch,mode,f'eager_{index}',devices[index])
                   for index,(batch,mode) in enumerate(CANDIDATES)]
         tested = [result for future in trials if (result := future.result()) is not None]
-    eligible = [row for _,row in tested if row['peak_reserved'] <= PEAK_LIMIT]
-    eligible.sort(key=lambda row: (row['peak_reserved'] >= 59*GIB,row['patches_per_second']),reverse=True)
+    # The compiled graph retains fewer activations. Apply the memory limit to
+    # compiled measurements rather than discarding a fit based on eager peaks.
+    eligible = [row for _,row in tested]
     if not eligible:
-        raise RuntimeError('No real-data eager trial fit within the A800 reservation budget')
+        raise RuntimeError('No real-data eager trial fit on the allocated A800s')
     compiled = []
     for index,row in enumerate(eligible):
         result = trial(row['batch_size'],row['checkpointing'],f'ddp_{index}')

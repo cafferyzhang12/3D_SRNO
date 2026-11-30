@@ -10,6 +10,15 @@ from vemgsbm import mri_perceptual, mri_v2_train
 from vemgsbm.runtime import fingerprint, load_checkpoint
 
 
+def test_ddp_layout_distinguishes_single_channel_stem_from_depthwise_refinement():
+    stem = torch.nn.Conv3d(1, 24, 3)
+    depthwise = torch.nn.Conv3d(24, 24, (3, 1, 1), groups=24)
+    module = torch.nn.Sequential(stem, depthwise)
+    mri_v2_train._cuda_convolution_layout(module)
+    assert stem.weight.stride() == (27, 27, 9, 3, 1)
+    assert depthwise.weight.stride() == (3, 1, 1, 1, 1)
+
+
 class TinyDataset:
     all_cases = ()
 

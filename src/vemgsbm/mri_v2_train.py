@@ -76,10 +76,11 @@ def _optimizer(parameters, settings, device):
 def _cuda_convolution_layout(model):
     torch.nn.utils.convert_conv2d_weight_memory_format(model, torch.channels_last)
     torch.nn.utils.convert_conv3d_weight_memory_format(model, torch.channels_last_3d)
-    # For one input channel per group, Conv3d backward uses the canonical
-    # contiguous stride. Match it before DDP lays out its gradient buckets.
+    # The single-channel stem receives planar input and returns a contiguous
+    # weight gradient. Depthwise convolutions consume channels-last features
+    # and keep that layout, including in their compiled backward passes.
     for layer in model.modules():
-        if isinstance(layer, torch.nn.Conv3d) and layer.weight.shape[1] == 1:
+        if isinstance(layer, torch.nn.Conv3d) and layer.in_channels == 1 and layer.groups == 1:
             layer.weight.data = layer.weight.detach().clone(memory_format=torch.contiguous_format)
     # Bound cuDNN v8 autotuning probes on the full HR patch shape.
     torch.backends.cudnn.benchmark_limit = 4
