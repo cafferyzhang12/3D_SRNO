@@ -28,7 +28,7 @@ model:
   window_size: 16
   state_codec: pixel_unshuffle
   refine_width: 24
-  gradient_checkpointing: 3
+  gradient_checkpointing: 4
   refinement_chunk: 16
 train:
   epochs: 35
@@ -36,7 +36,7 @@ train:
   warmup_epochs: 2
   bridge_warmup_epochs: 2
   atlas_warmup_epochs: 5
-  batch_size: 32
+  batch_size: 48
   accumulation_steps: 1
   train_samples: 1
   val_samples: 1
