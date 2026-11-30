@@ -125,12 +125,21 @@ def test_v2_training_arms_run_independently_after_gate(scheduler, tmp_path):
 
 
 def test_isohat_submits_one_training_and_one_dependent_evaluation(scheduler, tmp_path):
+    import hashlib
+    import json
+
     run, db = scheduler
     stage = tmp_path / "tmp" / "isohat"
     stage.mkdir(parents=True)
-    for name in ("selected.json", "formal.yaml"):
-        (stage / name).write_text("{}\n", encoding="utf-8")
+    config = b"{}\n"
+    (stage / "formal.yaml").write_bytes(config)
+    selection = stage / "selected.json"
+    selection.write_text(json.dumps({'gate_job_id':'100','formal_sha256':'mismatch'}), encoding='utf-8')
     args = dict(RUN_ID="isohat", MRI_V3_SCRATCH="tmp/isohat")
+    stale = run("bash scripts/submit_mri_v3_isohat.sh", MRI_V3_GATE_JOB="100", **args)
+    assert stale.returncode and not (db / "submitted").exists()
+    selection.write_text(json.dumps({'gate_job_id':'100','formal_sha256':hashlib.sha256(config).hexdigest()}),
+                         encoding='utf-8')
     failed = run("bash scripts/submit_mri_v3_isohat.sh", MRI_V3_GATE_JOB="102", **args)
     assert failed.returncode and not (db / "submitted").exists()
     result = run("bash scripts/submit_mri_v3_isohat.sh", MRI_V3_GATE_JOB="100", **args)
