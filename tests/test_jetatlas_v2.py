@@ -203,6 +203,24 @@ def test_regularizer_backward_and_state_potential(regularizer):
     assert any(p.grad is not None and p.grad.norm()>0 for p in model.routers.parameters())
 
 
+def test_training_potential_is_bounded_for_out_of_support_states(regularizer):
+    model,coeff,_,_=regularizer
+    prediction = coeff[:2].clone().requires_grad_()
+    outside = (coeff[:2]*1.e4).requires_grad_()
+    lr = torch.rand(2,1,1,8,8)
+    torch.manual_seed(6)
+    raw = model(prediction,coeff[:2],['c0','c1'],lr,outside)
+    torch.manual_seed(6)
+    bounded = model(prediction,coeff[:2],['c0','c1'],lr,outside,potential_bound=10.)
+    assert raw['jet_potential'] > 100
+    assert 0 < bounded['jet_potential'] <= 10
+    torch.testing.assert_close(bounded['jet_potential_raw'],raw['jet_potential'])
+    assert not bounded['jet_potential_raw'].requires_grad
+    grad, = torch.autograd.grad(bounded['loss'],outside)
+    assert grad.isfinite().all()
+    assert 'potential_bound' not in model.payload()['settings']
+
+
 def test_regularizer_online_is_hr_free_preserves_ll_and_roundtrips(regularizer):
     from vemgsbm.jetatlas import JetAtlasRegularizer
     model,coeff,_,_=regularizer

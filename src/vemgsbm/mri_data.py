@@ -24,6 +24,7 @@ from .mri_transforms import transform_volume
 
 SIDECAR = ".mri_sequence_positions.json"
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+TRAIN_MEMMAP_FILES = {"lr": "train_lr.uint8.bin", "hr": "train_hr.uint8.bin"}
 
 
 def _haar_statistics(value, mean, std):
@@ -409,6 +410,49 @@ def data_fingerprint(cases: Sequence[MRICase]) -> str:
     return hashlib.sha256(json.dumps(payload).encode("utf-8")).hexdigest()
 
 
+def _train_memmap_manifest(cases: Sequence[MRICase]) -> dict:
+    """Describe the contiguous uint8 layout for the complete, indexed TRAIN set."""
+    sizes = dict(lr=0, hr=0)
+    records = {}
+    pair_count = 0
+    for case in sorted(cases, key=lambda case: natural_key(case.id)):
+        if case.id in records or case.bits != 8 or not case.hq or len(case.lq) != len(case.hq):
+            raise ValueError(f"TRAIN uint8 memmap requires unique paired 8-bit MRI cases: {case.id}")
+        count = len(case.lq)
+        lr_shape = list(case.lr_shape)
+        hr_shape = [size * case.scale for size in lr_shape]
+        records[case.id] = dict(count=count, lr_shape=lr_shape, hr_shape=hr_shape,
+                                lr_offset=sizes["lr"], hr_offset=sizes["hr"],
+                                normalization_scale=case.normalization_scale,
+                                normalization_offset=case.normalization_offset)
+        sizes["lr"] += count * math.prod(lr_shape)
+        sizes["hr"] += count * math.prod(hr_shape)
+        pair_count += count
+    manifest = dict(version=1, split="train", dtype="uint8", train_fingerprint=data_fingerprint(cases),
+                    files=TRAIN_MEMMAP_FILES, sizes=sizes, pair_count=pair_count, cases=records)
+    encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    manifest["manifest_sha256"] = hashlib.sha256(encoded).hexdigest()
+    return manifest
+
+
+def _load_train_memmap(directory: Path, cases: Sequence[MRICase]) -> dict:
+    with (directory / "manifest.json").open(encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    if manifest != _train_memmap_manifest(cases):
+        raise ValueError(f"TRAIN memmap manifest differs from the indexed case layout: {directory}")
+    for kind, filename in TRAIN_MEMMAP_FILES.items():
+        path = directory / filename
+        if path.stat().st_size != manifest["sizes"][kind]:
+            raise ValueError(f"TRAIN memmap binary size differs from the manifest: {path}")
+    return manifest
+
+
+def _memmap_case_volume(mapping, record, kind):
+    shape = (record["count"], *record[kind + "_shape"])
+    offset = record[kind + "_offset"]
+    return mapping[offset:offset + math.prod(shape)].reshape(shape)
+
+
 def validate_case_splits(splits: Mapping[str, Sequence[MRICase]]) -> dict:
     seen = {}
     counts = {}
@@ -461,9 +505,12 @@ def upsample_xy_patch(plane: np.ndarray, y0: int, x0: int, height: int, width: i
 class PairedMRIPatchDataset(Dataset):
     def __init__(self, root_lq, root_hq, split, scale=4, patch_size=(5, 128, 128),
                  samples_per_volume=32, seed=42, cases=None, samples_per_epoch=None,
-                 return_base: bool = True, fast_trusted: bool = False, augment: bool = False, **index_options):
+                 return_base: bool = True, fast_trusted: bool = False, augment: bool = False,
+                 memmap_dir: str | Path | None = None, **index_options):
         if split not in {"train", "val", "test"}:
             raise ValueError("MRI split must be train, val, or test")
+        if memmap_dir is not None and split != "train":
+            raise ValueError("MRI memmap is only available for TRAIN")
         if (len(patch_size) != 3 or any(not isinstance(size, int) or size < 1 for size in patch_size)
                 or not isinstance(scale, int) or scale < 1 or any(size % scale for size in patch_size[1:])):
             raise ValueError("MRI HR patch must be positive ZYX with Y/X divisible by scale")
@@ -484,6 +531,11 @@ class PairedMRIPatchDataset(Dataset):
         self.samples_per_epoch = samples_per_epoch
         self.return_base = return_base
         self.fast_trusted = fast_trusted and split == "train"
+        self._memmap_dir = Path(memmap_dir) if memmap_dir is not None else None
+        self._memmap_cases = (None if self._memmap_dir is None else
+                              _load_train_memmap(self._memmap_dir, self.all_cases)["cases"])
+        self._memmaps = None
+        self._memmap_pid = None
         self._windows = []
         depth, height, width = self.patch_size
         for case in self.all_cases:
@@ -517,6 +569,34 @@ class PairedMRIPatchDataset(Dataset):
         rng = np.random.default_rng(np.random.SeedSequence([self.seed, self.epoch, 919]))
         self._case_order = rng.permutation(len(self.cases))
 
+    def __getstate__(self):
+        # Spawn workers must reopen the two read-only maps rather than pickle their contents.
+        return {**self.__dict__, "_memmaps": None, "_memmap_pid": None}
+
+    def _memmap_patch(self, case, z, y, x, depth, height, width):
+        pid = os.getpid()
+        if self._memmap_pid != pid:
+            self._memmaps = {kind: np.memmap(self._memmap_dir / name, dtype=np.uint8, mode="r")
+                             for kind, name in TRAIN_MEMMAP_FILES.items()}
+            self._memmap_pid = pid
+        record = self._memmap_cases[case.id]
+        scale = self.scale
+        lr_height, lr_width = height // scale, width // scale
+        planes = slice(z, z + depth)
+        low = _memmap_case_volume(self._memmaps["lr"], record, "lr")[planes]
+        high = _memmap_case_volume(self._memmaps["hr"], record, "hr")[
+            planes, y * scale:y * scale + height, x * scale:x * scale + width]
+        offset, divisor = case.normalization_offset, case.normalization_scale
+        high = (high.astype(np.float32) - offset) / divisor
+        base = []
+        if self.return_base:
+            low = (low.astype(np.float32) - offset) / divisor
+            base = [upsample_xy_patch(plane, y, x, lr_height, lr_width, scale) for plane in low]
+            low = np.ascontiguousarray(low[:, y:y + lr_height, x:x + lr_width])
+        else:
+            low = (low[:, y:y + lr_height, x:x + lr_width].astype(np.float32) - offset) / divisor
+        return low, high, base
+
     def __getitem__(self, index):
         if isinstance(index, tuple):
             epoch, index = index
@@ -533,21 +613,26 @@ class PairedMRIPatchDataset(Dataset):
         lr_height, lr_width = height // self.scale, width // self.scale
         y0 = int(rng.integers(case.lr_shape[0] - lr_height + 1))
         x0 = int(rng.integers(case.lr_shape[1] - lr_width + 1))
-        low_frames, high_frames, base_frames = [], [], []
-        trusted = self.fast_trusted and bool(case.fingerprint)
-        for position in range(z0, z0 + depth):
-            low = read_plane(case.lq[position], case.normalization_scale, case.normalization_offset,
-                             case.channel_policy, case.bits, fast_trusted=trusted)
-            high = read_plane(case.hq[position], case.normalization_scale, case.normalization_offset,
-                              case.channel_policy, case.bits, fast_trusted=trusted)
-            if low.shape != case.lr_shape or high.shape != tuple(size * self.scale for size in case.lr_shape):
-                raise ValueError(f"MRI image shape changed after indexing: {case.lq[position]}, {case.hq[position]}")
-            low_frames.append(low[y0:y0 + lr_height, x0:x0 + lr_width])
-            high_frames.append(high[y0 * self.scale:y0 * self.scale + height, x0 * self.scale:x0 * self.scale + width])
-            if self.return_base:
-                base_frames.append(upsample_xy_patch(low, y0, x0, lr_height, lr_width, self.scale))
-        lr = torch.from_numpy(np.stack(low_frames)).unsqueeze(0)
-        hr = torch.from_numpy(np.stack(high_frames)).unsqueeze(0)
+        if self._memmap_dir is not None:
+            low, high, base_frames = self._memmap_patch(case, z0, y0, x0, depth, height, width)
+        else:
+            low_frames, high_frames, base_frames = [], [], []
+            trusted = self.fast_trusted and bool(case.fingerprint)
+            for position in range(z0, z0 + depth):
+                low = read_plane(case.lq[position], case.normalization_scale, case.normalization_offset,
+                                 case.channel_policy, case.bits, fast_trusted=trusted)
+                high = read_plane(case.hq[position], case.normalization_scale, case.normalization_offset,
+                                  case.channel_policy, case.bits, fast_trusted=trusted)
+                if low.shape != case.lr_shape or high.shape != tuple(size * self.scale for size in case.lr_shape):
+                    raise ValueError(f"MRI image shape changed after indexing: {case.lq[position]}, {case.hq[position]}")
+                low_frames.append(low[y0:y0 + lr_height, x0:x0 + lr_width])
+                high_frames.append(high[y0 * self.scale:y0 * self.scale + height,
+                                        x0 * self.scale:x0 * self.scale + width])
+                if self.return_base:
+                    base_frames.append(upsample_xy_patch(low, y0, x0, lr_height, lr_width, self.scale))
+            low, high = np.stack(low_frames), np.stack(high_frames)
+        lr = torch.from_numpy(low).unsqueeze(0)
+        hr = torch.from_numpy(high).unsqueeze(0)
         item = {"hr": hr, "lr": lr, "id": case.id}
         if self.return_base:
             item.update(base=torch.stack(base_frames).unsqueeze(0), mask=torch.zeros_like(hr))

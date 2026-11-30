@@ -517,16 +517,16 @@ class JetAtlasRegularizer(nn.Module):
         # Fill shortages from any remaining stratum without duplicate sites.
         return (priorities+selected).topk(count,dim=-1).indices
 
-    def forward(self,prediction,target,case_ids,lr_features=None,state=None,reference=None):
+    def forward(self,prediction,target,case_ids,lr_features=None,state=None,reference=None,*,potential_bound=None):
         # QR/SVD/Gram solves and distance kernels require float32 under bf16 AMP.
         # Casts preserve the graph back to the image network and LR encoder.
         with torch.autocast(device_type=prediction.device.type, enabled=False):
             return self._forward(prediction.float(),target.float(),case_ids,
                 None if lr_features is None else lr_features.float(),
                 None if state is None else state.float(),
-                None if reference is None else reference.float())
+                None if reference is None else reference.float(),potential_bound)
 
-    def _forward(self,prediction,target,case_ids,lr_features=None,state=None,reference=None):
+    def _forward(self,prediction,target,case_ids,lr_features=None,state=None,reference=None,potential_bound=None):
         if prediction.shape != target.shape or not case_ids or len(case_ids) != len(prediction) or any(c not in self.folds for c in case_ids):
             raise ValueError('TRAIN geometry needs paired coefficients and known cross-fit case IDs')
         if prediction.ndim != 5 or prediction.shape[1] != 16:
@@ -535,6 +535,8 @@ class JetAtlasRegularizer(nn.Module):
             raise ValueError('Bridge state and prediction must align')
         if lr_features is None or lr_features.ndim != 5 or len(lr_features) != len(prediction):
             raise ValueError('Aligned LR features are required for leak-free chart routing')
+        if potential_bound is not None and (not math.isfinite(potential_bound) or potential_bound <= 0):
+            raise ValueError('Atlas potential bound must be positive and finite')
         lr_grid = _lr_grid(lr_features,self.lr_dim,prediction.shape[2:])
         sites = self._sample_sites(target.detach(),self.site_budget,reference)
         b,count = sites.shape
@@ -551,11 +553,13 @@ class JetAtlasRegularizer(nn.Module):
         for index,case in enumerate(case_ids):
             groups[self.folds[case]].append(index)
         values = {key:prediction.new_zeros(()) for key in ('jet_asym','jet_neighbor','jet_potential','router_kl')}
+        if potential_bound is not None:
+            values['jet_potential_raw'] = prediction.new_zeros(())
         for fold,indices in enumerate(groups):
             if indices:
                 selected = torch.tensor(indices,device=prediction.device)
                 fold_values = self._forward_fold(fold,pred_rows[selected],truth_rows[selected],state_rows[selected],
-                                                 lr_rows[selected],valid[selected])
+                                                 lr_rows[selected],valid[selected],potential_bound)
                 for key,value in fold_values.items():
                     values[key] = values[key]+value*(len(indices)/b)
             else:
@@ -569,7 +573,7 @@ class JetAtlasRegularizer(nn.Module):
         values['jet_query_sites']=prediction.new_tensor(b*count)
         return values
 
-    def _forward_fold(self, fold, prediction, target, state, lr, valid):
+    def _forward_fold(self, fold, prediction, target, state, lr, valid, potential_bound=None):
         pca,atlas,router = self.pcas[fold],self.atlases[fold],self.routers[fold]
         y = pca(target[:,:,0]).flatten(0,1)
         with torch.no_grad():
@@ -599,9 +603,17 @@ class JetAtlasRegularizer(nn.Module):
         local = atlas.query_projection_only(expanded,chart_ids=ids)
         surface = (expanded-local['projection']).square().mean(-1)
         support = F.softplus(local['support_distance']/float(self.settings.get('support_temperature',.25))).square()
-        potential = (weights*(float(self.settings.get('surface_weight',1.))*surface+
-                    float(self.settings.get('support_weight',.01))*support)).sum(-1).mean()
-        return dict(jet_asym=asym,jet_neighbor=neighbor,jet_potential=potential,router_kl=distillation)
+        cost = (float(self.settings.get('surface_weight',1.))*surface+
+                float(self.settings.get('support_weight',.01))*support)
+        values = dict(jet_asym=asym,jet_neighbor=neighbor,router_kl=distillation)
+        if potential_bound is not None:
+            with torch.no_grad():
+                values['jet_potential_raw'] = (weights*cost).sum(-1).mean()
+            # A single unrepresentative narrow chart must not dominate the
+            # whole mixed-chart batch. Near support, tanh preserves the slope.
+            cost = potential_bound*(cost/potential_bound).tanh()
+        values['jet_potential'] = (weights*cost).sum(-1).mean()
+        return values
 
     def _online_delta(self,coefficients,lr_features,*,tau_eb=None,noise_variance=.001,curvature=False,stride=1):
         rows=hf_patches(coefficients,stride=stride)

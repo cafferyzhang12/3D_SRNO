@@ -6,16 +6,17 @@ import torch
 
 
 class ModelEMA:
-    def __init__(self, model, decay=.999):
+    def __init__(self, model, decay=.999, *, warmup=False):
         if not 0 <= decay < 1:
             raise ValueError("EMA decay must be in [0,1)")
         self.model = copy.deepcopy(model).eval().requires_grad_(False)
-        self.decay, self.updates = decay, 0
+        self.decay, self.updates, self.warmup = decay, 0, warmup
 
     @torch.no_grad()
     def update(self, model):
+        decay = min(self.decay, (1 + self.updates) / (10 + self.updates)) if self.warmup else self.decay
         for target, value in zip(self.model.parameters(),model.parameters(),strict=True):
-            target.lerp_(value.detach(),1-self.decay)
+            target.lerp_(value.detach(),1-decay)
         for target, value in zip(self.model.buffers(),model.buffers(),strict=True):
             target.copy_(value.detach())
         self.updates += 1

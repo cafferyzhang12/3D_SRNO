@@ -2,7 +2,7 @@ import torch
 from torch import nn
 import pytest
 
-from vemgsbm.frequency_bridge import integrate_frequency_bridge
+from vemgsbm.frequency_bridge import integrate_frequency_bridge, self_conditioned_bridge_state
 from vemgsbm.momentum.model import HaarXY
 from vemgsbm.mri_v2 import V2Objective
 from vemgsbm.mri_v2_losses import ReconstructionLoss
@@ -12,6 +12,7 @@ from vemgsbm.mri_v2_train import prepare_train_geometry
 class RecordingBridge(nn.Module):
     sigma_bridge = 0.
     frequency_split = True
+    state_codec = 'haar'
 
     def __init__(self):
         super().__init__()
@@ -107,6 +108,84 @@ def test_curriculum_runs_shared_hr_head_for_both_bridge_predictions():
     assert objective.bridge_scale == .8 and objective.atlas_scale == .02
     objective.set_epoch(100.)
     assert objective.bridge_scale == .8 and objective.atlas_scale == .02
+
+
+def test_self_conditioning_matches_euler_midpoint_and_reads_hr_once():
+    model, atlas = RecordingBridge(), RecordingAtlas()
+    cfg = config()
+    cfg['train'].update(self_conditioned_bridge=True, start_residual_weight=.25)
+    original_atlas = atlas.forward
+    atlas.forward = lambda prediction, target, cases, **kw: original_atlas(
+        prediction, target, cases, state=None, **kw)
+    objective = V2Objective(model,cfg,atlas)
+    hr_calls = []
+    objective.reconstruction.register_forward_hook(
+        lambda module, args, kwargs, output: hr_calls.append((len(args[0]), kwargs)), with_kwargs=True)
+    lr = torch.rand(4,1,2,4,4)
+    hr = torch.rand(4,1,2,16,16)
+    cases = ['train-a','train-b','train-c','train-d']
+
+    assert not objective.has_unused_parameters
+    before = objective(lr,hr,cases)
+    before['loss'].backward()
+    assert atlas.scale.grad == 0 and model.scalar.grad.abs() > 0
+    assert not atlas.calls and hr_calls == [(4,{})]
+    objective.zero_grad()
+    objective.set_epoch(5.)
+
+    measured = objective(lr,hr,cases)
+    interior = model.states[-1]
+    assert hr_calls[-1] == (4,{'split_at':2})
+    assert len(hr_calls) == len(model.decoded) == model.encoder_calls == 2
+    assert model.times == [0.,0.,.5]
+    assert not interior.requires_grad
+    assert measured['start_residual'].requires_grad
+    predicted_endpoint, coordinate_target, seen_cases, seen_lr, _, seen_hr = atlas.calls[-1]
+    torch.testing.assert_close(coordinate_target, 2*model.codec.encode(hr-model.prepare_base(lr)))
+    torch.testing.assert_close(predicted_endpoint[:2], 2*(model.scalar*.01).expand_as(predicted_endpoint[:2]))
+    assert seen_cases == cases and seen_lr is lr and seen_hr is hr
+
+    endpoint = lambda x, t: model(x,lr[2:],t)
+    expected, _ = integrate_frequency_bridge(endpoint, torch.zeros_like(interior), 2,
+                                             solver='euler', return_aux=True)
+    torch.testing.assert_close(interior, model.states[-1], atol=0, rtol=0)
+    torch.testing.assert_close(predicted_endpoint[2:], 2*expected)
+    objective(lr, 1-hr, cases)
+    torch.testing.assert_close(interior, model.states[-1], atol=0, rtol=0)
+    assert measured['start_ssim'].requires_grad and measured['bridge_ssim'].requires_grad
+    measured['loss'].backward()
+    assert model.scalar.grad.abs() > 0 and atlas.scale.grad.abs() > 0
+
+
+def test_training_bridge_noise_perturbs_at_most_half_without_haar_ll():
+    endpoint = torch.rand(5,16,2,3,4, requires_grad=True)
+    midpoint, time = self_conditioned_bridge_state(endpoint)
+    torch.testing.assert_close(midpoint, endpoint.detach()*.5, atol=0, rtol=0)
+    assert time == .5 and not midpoint.requires_grad
+    torch.manual_seed(4)
+    noisy, _ = self_conditioned_bridge_state(endpoint, sigma=.03, preserve_ll=True)
+    torch.manual_seed(4)
+    identical, _ = self_conditioned_bridge_state(endpoint, sigma=.03, preserve_ll=True)
+    torch.testing.assert_close(noisy, identical, atol=0, rtol=0)
+    torch.testing.assert_close(noisy[:,:1], midpoint[:,:1], atol=0, rtol=0)
+    assert (noisy != midpoint).flatten(1).any(1).sum().item() == 2
+
+
+def test_split_shared_reconstruction_matches_terms_and_gradients_of_two_calls():
+    torch.manual_seed(17)
+    loss = ReconstructionLoss({'grad_l1':.1})
+    prediction = torch.rand(3,1,2,19,17,requires_grad=True)
+    reference = torch.rand_like(prediction)
+    combined = loss(prediction,reference,split_at=1)
+    separate = (loss(prediction[:1],reference[:1]),loss(prediction[1:],reference[1:]))
+    for observed, expected in zip(combined,separate,strict=True):
+        assert observed.keys() == expected.keys()
+        for key in observed:
+            torch.testing.assert_close(observed[key],expected[key],atol=5.e-7,rtol=1.e-6)
+    def gradient(groups, retain_graph):
+        value = groups[0]['loss']+.5*groups[1]['loss']
+        return torch.autograd.grad(value,prediction,retain_graph=retain_graph)[0]
+    torch.testing.assert_close(gradient(combined,True),gradient(separate,False),atol=1.e-7,rtol=1.e-5)
 
 
 def test_sobel_charbonnier_respects_constant_offsets_and_has_edge_gradient():

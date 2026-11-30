@@ -50,6 +50,18 @@ def validate_config(cfg):
             raise ValueError('IsoHAT requires the zero-noise conditional bridge')
         if not cfg.get('frequency_split', True):
             raise ValueError('IsoHAT requires its residual bridge')
+        if train.get('self_conditioned_bridge', False):
+            if sampling.get('solver', 'heun') != 'euler' or sampling['steps'] not in (1,2):
+                raise ValueError('Self-conditioned training uses the midpoint of deterministic two-step Euler')
+            for key in ('start_residual_weight', 'sigma_train'):
+                value = train.get(key, 0.)
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError(f'Invalid {key}')
+            if not 0 <= train.get('bridge_noise_fraction', .5) <= .5:
+                raise ValueError('At most half the bridge items may use training noise')
+            potential_bound = train.get('atlas_potential_bound')
+            if potential_bound is not None and (not math.isfinite(potential_bound) or potential_bound <= 0):
+                raise ValueError('Atlas potential bound must be positive and finite')
     if train.get('rollout_weight', 0.):
         steps = train.get('rollout_steps', 3)
         if not 0 < train.get('rollout_fraction', .25) <= 1 or type(steps) is not int or steps < 2:
@@ -105,12 +117,17 @@ class V2Objective(nn.Module):
         self.rollout_weight = train.get('rollout_weight', 0.) if model.frequency_split else 0.
         self.atlas_weight = cfg.get('atlas_weight', 0.)
         self.isohat = is_isohat(cfg)
+        self.self_conditioned = self.isohat and train.get('self_conditioned_bridge', False)
+        self.start_residual_weight = train.get('start_residual_weight', 0.)
+        self.sigma_train = train.get('sigma_train', 0.)
+        self.bridge_noise_fraction = train.get('bridge_noise_fraction', .5)
+        self.atlas_potential_bound = train.get('atlas_potential_bound')
         self.bridge_warmup = train.get('bridge_warmup_epochs', 0)
         self.atlas_warmup = train.get('atlas_warmup_epochs', 0)
         self.set_epoch(0)
         if not self.isohat:
             self.model.epsilon.requires_grad_(bool(self.noise_weight))
-        self.has_unused_parameters = (atlas is not None
+        self.has_unused_parameters = (not self.self_conditioned and atlas is not None
             and (not self.atlas_weight or self.isohat and bool(self.atlas_warmup))
             and any(parameter.requires_grad for parameter in atlas.parameters()))
 
@@ -120,6 +137,71 @@ class V2Objective(nn.Module):
             raise ValueError('Curriculum epoch must be finite and nonnegative')
         self.bridge_scale = self.bridge_weight * (min(1., epoch/self.bridge_warmup) if self.bridge_warmup else 1.)
         self.atlas_scale = self.atlas_weight * (min(1., epoch/self.atlas_warmup) if self.atlas_warmup else 1.)
+
+    def _self_conditioned_forward(self, lr, hr, case_ids, base, condition):
+        from .frequency_bridge import self_conditioned_bridge_state
+
+        model = self.model
+        with torch.no_grad(), torch.autocast(lr.device.type, enabled=False):
+            target = model.normalize_state(model.codec.encode(hr-base))
+        start, start_features = model(torch.zeros_like(target), condition, 0.,
+                                      predict_noise=False, trusted_time=True)
+
+        # Only the latter half needs a second bridge prediction. Both subsets
+        # use their deployment readout through one batch of HR refinement.
+        split = len(lr)//2 if self.bridge_scale else 0
+        endpoint, features = start, start_features
+        if split:
+            state, time = self_conditioned_bridge_state(start[split:], sigma=self.sigma_train,
+                noise_fraction=self.bridge_noise_fraction, preserve_ll=model.state_codec == 'haar')
+            bridge, bridge_features = model(state, condition[split:], time,
+                                             predict_noise=False, trusted_time=True)
+            endpoint = torch.cat((start[:split],bridge))
+            features = torch.cat((start_features[:split],bridge_features))
+        prediction = model.decode_prediction(endpoint, base, condition, bridge_features=features)
+        if split:
+            start_terms, bridge_terms = self.reconstruction(prediction, hr, split_at=split)
+            loss = start_terms.pop('loss') + self.bridge_scale*bridge_terms.pop('loss')
+        else:
+            start_terms = self.reconstruction(prediction, hr)
+            loss = start_terms.pop('loss')
+            bridge_terms = {key: loss.new_zeros(()) for key in start_terms}
+        terms = {f'start_{key}': value for key, value in start_terms.items()}
+        terms.update({f'bridge_{key}': value for key, value in bridge_terms.items()})
+
+        with torch.autocast(lr.device.type, enabled=False):
+            epsilon = self.reconstruction.epsilon
+            start_fp32 = start.float()
+            residual = ((start_fp32-target).square()+epsilon**2).sqrt().mean()-epsilon
+            with torch.no_grad():
+                ratio = (start_fp32.square().mean()/target.square().mean().clamp_min(1.e-12)).sqrt()
+        loss = loss + self.start_residual_weight*residual
+        terms.update(start_residual=residual, start_residual_rms_ratio=ratio,
+                     bridge_scale=loss.new_tensor(self.bridge_scale), atlas_scale=loss.new_tensor(self.atlas_scale))
+
+        if self.atlas_weight:
+            if self.atlas is None or case_ids is None:
+                raise ValueError('TRAIN geometry requires cross-fitted atlas and case IDs')
+            keys = ('jet_asym','jet_neighbor','jet_potential','router_kl','jet_query_sites')
+            if self.atlas_potential_bound is not None:
+                keys += ('jet_potential_raw',)
+            terms.update({key: loss.new_zeros(()) for key in keys})
+        if self.atlas_scale:
+            with torch.autocast(lr.device.type, enabled=False):
+                # Fitted rows and deployment shrinkage are clean HR residuals
+                # in TRAIN-whitened Haar HF units. Query the same endpoint,
+                # without rescinding part of the residual at an interior time.
+                options = {} if self.atlas_potential_bound is None else {'potential_bound': self.atlas_potential_bound}
+                geometry = self.atlas(model.to_atlas_coefficients(endpoint.float()),
+                    model.to_atlas_coefficients(target), case_ids, lr_features=lr, reference=hr, **options)
+            loss = loss + self.atlas_scale*geometry.pop('loss')
+            terms.update(geometry)
+        elif self.atlas is not None:
+            # Step zero has no atlas contribution. Keep every trainable router
+            # in the DDP graph without running its geometry queries.
+            loss = loss + sum(p.reshape(-1)[0]*0 for p in self.atlas.parameters() if p.requires_grad)
+        terms['loss'] = loss
+        return terms
 
     def _isohat_forward(self, lr, hr, case_ids, base, condition):
         from .frequency_bridge import sample_frequency_bridge
@@ -183,6 +265,8 @@ class V2Objective(nn.Module):
         m = self.model
         base = m.prepare_base(lr)
         condition = m.lr_encoder(lr)
+        if self.self_conditioned:
+            return self._self_conditioned_forward(lr, hr, case_ids, base, condition)
         if self.isohat:
             return self._isohat_forward(lr, hr, case_ids, base, condition)
         with torch.no_grad(), torch.autocast(lr.device.type, enabled=False):

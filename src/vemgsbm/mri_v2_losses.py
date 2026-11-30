@@ -99,7 +99,7 @@ def multiscale_ssim(prediction, reference, levels=4):
         return _multiscale_ssim(x, y, _ssim_components(_paired_moments(x, y)), levels)
 
 
-def _multiscale_ssim(x, y, first_components, levels=4):
+def _multiscale_ssim(x, y, first_components, levels=4, *, reduce=torch.mean):
     structures = []
     luminance, cs = first_components
     for level in range(levels):
@@ -112,7 +112,7 @@ def _multiscale_ssim(x, y, first_components, levels=4):
     weights = weights/weights.sum()
     factors = torch.stack(structures)
     factors = torch.cat((factors[:-1], (factors[-1]*luminance.mean((-2, -1)))[None]), dim=0)
-    return torch.exp((weights[:, None]*factors.clamp_min(1.e-6).log()).sum(0)).mean()
+    return reduce(torch.exp((weights[:, None]*factors.clamp_min(1.e-6).log()).sum(0)))
 
 
 class ReconstructionLoss(nn.Module):
@@ -142,21 +142,31 @@ class ReconstructionLoss(nn.Module):
         if lpips_model is not None:
             lpips_model.eval().requires_grad_(False)
 
-    def forward(self, prediction, reference):
+    def forward(self, prediction, reference, *, split_at=None):
+        """Return scalar terms or two sets of terms from one image batch."""
         _validate_pair(prediction, reference)
+        if split_at is not None and not 0 < split_at < len(prediction):
+            raise ValueError('Both reconstruction groups must contain images')
+
+        def reduce(value):
+            if split_at is None:
+                return value.mean()
+            per_item = value.reshape(len(prediction), -1).mean(dim=1)
+            return torch.stack((per_item[:split_at].mean(), per_item[split_at:].mean()))
+
         # Disable AMP for statistics/FFT: bf16 cancellation erases small MRI
         # variances, and CUDA FFT does not support arbitrary half-size grids.
         with torch.autocast(device_type=prediction.device.type, enabled=False):
             p, r = prediction.float(), reference.float()
-            zero = p.new_zeros(())
+            zero = p.new_zeros(() if split_at is None else (2,))
             terms = {}
-            terms["charbonnier"] = (((p-r).square()+self.epsilon**2).sqrt().mean()-self.epsilon
+            terms["charbonnier"] = (reduce(((p-r).square()+self.epsilon**2).sqrt())-self.epsilon
                                     if self.weights["charbonnier"] else zero)
             if self.weights["grad_l1"]:
                 # Sobel is linear, so filtering the residual needs just one
                 # convolution for both images and both in-plane derivatives.
                 edge_error = F.conv2d(image_planes(p-r), self.sobel.to(p))
-                terms["grad_l1"] = (edge_error.square()+self.epsilon**2).sqrt().mean()-self.epsilon
+                terms["grad_l1"] = reduce((edge_error.square()+self.epsilon**2).sqrt())-self.epsilon
             terms.update(ssim=zero, msssim=zero, local_std=zero)
             structure_loss = bool(self.weights["ssim"] or self.weights["msssim"])
             if structure_loss or self.weights["local_std"]:
@@ -165,27 +175,29 @@ class ReconstructionLoss(nn.Module):
                 if structure_loss:
                     components = _ssim_components(moments)
                     if self.weights["ssim"]:
-                        terms["ssim"] = 1-(components[0]*components[1]).mean()
+                        terms["ssim"] = 1-reduce(components[0]*components[1])
                     if self.weights["msssim"]:
-                        terms["msssim"] = 1-_multiscale_ssim(x, y, components)
+                        terms["msssim"] = 1-_multiscale_ssim(x, y, components, reduce=reduce)
                 if self.weights["local_std"]:
                     vp, vr = moments[2:4]
                     # Epsilon keeps derivatives finite in flat patches.
-                    terms["local_std"] = ((vp.clamp_min(0)+1.e-8).sqrt()
-                                          -(vr.clamp_min(0)+1.e-8).sqrt()).abs().mean()
+                    terms["local_std"] = reduce(((vp.clamp_min(0)+1.e-8).sqrt()
+                                                 -(vr.clamp_min(0)+1.e-8).sqrt()).abs())
             if self.weights["fft_log"] or self.weights["fft_complex"]:
                 a, b = torch.fft.rfft2(p, norm="ortho"), torch.fft.rfft2(r, norm="ortho")
-                terms["fft_log"] = ((torch.log1p(a.abs())-torch.log1p(b.abs())).abs().mean()
+                terms["fft_log"] = (reduce((torch.log1p(a.abs())-torch.log1p(b.abs())).abs())
                                     if self.weights["fft_log"] else zero)
-                terms["fft_complex"] = (a-b).abs().mean() if self.weights["fft_complex"] else zero
+                terms["fft_complex"] = reduce((a-b).abs()) if self.weights["fft_complex"] else zero
             else:
                 terms.update(fft_log=zero, fft_complex=zero)
             if self.weights["lpips"]:
                 xp, xr = image_planes(p).repeat(1, 3, 1, 1), image_planes(r).repeat(1, 3, 1, 1)
-                terms["lpips"] = self.lpips_model(2*xp-1, 2*xr-1).mean()
+                terms["lpips"] = reduce(self.lpips_model(2*xp-1, 2*xr-1))
             else:
                 terms["lpips"] = zero
             terms["loss"] = sum(self.weights[key]*value for key, value in terms.items())
+            if split_at is not None:
+                return tuple({key: value[index] for key, value in terms.items()} for index in range(2))
             return terms
 
 

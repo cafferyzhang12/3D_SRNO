@@ -245,6 +245,21 @@ def test_ema_and_lr_schedule_are_optimizer_step_based():
     assert rates[-1] == pytest.approx(.01)
 
 
+def test_ema_warmup_uses_completed_updates_and_caps_at_final_decay():
+    model = torch.nn.Linear(1, 1, bias=False)
+    model.weight.data.zero_()
+    ema = ModelEMA(model, .5, warmup=True)
+    model.weight.data.fill_(1)
+    ema.update(model)
+    torch.testing.assert_close(ema.model.weight, torch.full_like(model.weight, .9))
+    ema.update(model)
+    torch.testing.assert_close(ema.model.weight, torch.full_like(model.weight, 1 - .1 * 2 / 11))
+    ema.updates = 12
+    model.weight.data.zero_()
+    ema.update(model)
+    torch.testing.assert_close(ema.model.weight, torch.full_like(model.weight, .5 * (1 - .1 * 2 / 11)))
+
+
 def test_mls_and_straightening_training_checkpoint_contract(tmp_path):
     cfg = x1_config(tmp_path)
     path = tmp_path/"teacher.yaml"

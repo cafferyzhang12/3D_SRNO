@@ -17,4 +17,4 @@ checkpoint="$MRI_V3_RUN_DIR/best.pt"
 [[ -s "$checkpoint" ]]
 gsbm_torchrun -m vemgsbm.mri_v2_compare --checkpoint "$checkpoint" --device cuda \
     --case-inventory "$MRI_V3_SCRATCH/trainval_inventory.json.gz" \
-    --output "$MRI_V3_RUN_DIR/multimode_val" --tta-mode x4
+    --output "$MRI_V3_RUN_DIR/multimode_val" --tta-mode x4 --step-ablation

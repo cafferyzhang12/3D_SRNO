@@ -6,6 +6,7 @@ data:
   scale: 4
   patch_size: [7, 256, 256]
   augment: true
+  memmap_dir: tmp/mri_memmap_cache
   channel_policy: identical_rgb_to_gray
   scan_workers: 4
   train:
@@ -26,9 +27,9 @@ model:
   heads: 4
   window_size: 16
   state_codec: pixel_unshuffle
-  refine_width: 48
+  refine_width: 24
   gradient_checkpointing: 3
-  refinement_chunk: 4
+  refinement_chunk: 16
 train:
   epochs: 35
   schedule_epochs: 35
@@ -47,14 +48,23 @@ train:
   threads: 4
   seed: 42
   validation_seed: 42
-  clip_grad_norm: 1.0
+  clip_grad_norm: 2.0
   ema_decay: 0.999
+  ema_warmup: true
   amp_dtype: bfloat16
   compile: true
+  compile_lr_encoder: true
+  self_conditioned_bridge: true
+  start_residual_weight: 0.25
+  sigma_train: 0.03
+  bridge_noise_fraction: 0.5
+  atlas_potential_bound: 10.0
   bridge_weight: 0.5
   noise_weight: 0.0
   rollout_weight: 0.0
   val_every_epochs: 2
+  val_first_epoch: true
+  val_first_epoch_compare_steps: true
   val_final_epochs: 7
   save_every_updates: 500
   report_every_updates: 32

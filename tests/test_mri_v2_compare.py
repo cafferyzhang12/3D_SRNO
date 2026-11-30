@@ -23,6 +23,18 @@ def test_paired_configs_change_only_online_switch_and_preserve_source():
     assert ck==original and cfg['offline']['sampling']['steps']==8
 
 
+def test_step_ablation_uses_four_modes_with_a_single_sampling_change():
+    ck = checkpoint()
+    ck['config'].update(model={'architecture': 'IsoHATBridge25D'})
+    ck['config']['sampling'].update(steps=2, solver='euler')
+    cfg = comparison_configs(ck, 'x4', step_ablation=True)
+    assert list(cfg) == ['one_step', 'offline', 'online_atlas', 'offline_tta_x4']
+    assert [value['sampling']['steps'] for value in cfg.values()] == [1, 2, 2, 2]
+    assert [value['online_atlas'] for value in cfg.values()] == [False, False, True, False]
+    assert [value.get('tta_mode', 'none') for value in cfg.values()] == ['none', 'none', 'none', 'x4']
+    assert ck['config']['sampling']['steps'] == 2
+
+
 @pytest.mark.parametrize("mode", ["x4", "x8"])
 def test_tta_modes_use_the_same_sampling_and_independent_atlas_flags(mode):
     ck = checkpoint()

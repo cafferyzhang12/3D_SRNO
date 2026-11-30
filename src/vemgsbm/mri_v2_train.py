@@ -58,6 +58,7 @@ def _restore_rng(state, device):
 def _should_validate(epoch, settings):
     completed = epoch + 1
     return (completed == settings["epochs"]
+            or completed == 1 and settings.get("val_first_epoch", False)
             or completed % settings.get("val_every_epochs", 1) == 0
             or completed > settings["epochs"] - settings.get("val_final_epochs", 10))
 
@@ -75,6 +76,11 @@ def _optimizer(parameters, settings, device):
 def _cuda_convolution_layout(model):
     torch.nn.utils.convert_conv2d_weight_memory_format(model, torch.channels_last)
     torch.nn.utils.convert_conv3d_weight_memory_format(model, torch.channels_last_3d)
+    # For one input channel per group, Conv3d backward uses the canonical
+    # contiguous stride. Match it before DDP lays out its gradient buckets.
+    for layer in model.modules():
+        if isinstance(layer, torch.nn.Conv3d) and layer.weight.shape[1] == 1:
+            layer.weight.data = layer.weight.detach().clone(memory_format=torch.contiguous_format)
     # Bound cuDNN v8 autotuning probes on the full HR patch shape.
     torch.backends.cudnn.benchmark_limit = 4
 
@@ -84,23 +90,31 @@ def _compile_backbone(model, settings, context, stack):
     # subgraphs without specializing on case IDs, fold sizes, or logging.
     if context.device.type != "cuda" or not settings.get("compile", True):
         return
+    compile_encoder = settings.get('compile_lr_encoder', not hasattr(model, 'atlas_codec'))
+    require_encoder = compile_encoder and hasattr(model, 'atlas_codec')
     try:
         from torch._dynamo import config as dynamo_config
         from torch._inductor import config as inductor_config
 
-        stack.enter_context(dynamo_config.patch(suppress_errors=True))
+        stack.enter_context(dynamo_config.patch(suppress_errors=not require_encoder))
         threads = int(os.environ.get("TORCHINDUCTOR_COMPILE_THREADS", "1"))
         stack.enter_context(inductor_config.patch(compile_threads=threads))
-        modules = (model, model.refinement)
-        if not hasattr(model, 'atlas_codec'):
-            modules = (model, model.lr_encoder, model.refinement)
-        compiled = [torch.compile(module.forward) for module in modules]
+        modules = (('bridge_head',model), ('refinement',model.refinement))
+        if compile_encoder:
+            modules += (('lr_encoder',model.lr_encoder),)
+        compiled = [torch.compile(module.forward, fullgraph=require_encoder and name=='lr_encoder')
+                    for name,module in modules]
     except (AttributeError, ImportError, RuntimeError, ValueError) as exc:
+        if require_encoder:
+            raise
         if context.is_main:
             print(json.dumps({"compile_fallback": f"{type(exc).__name__}: {exc}"}), flush=True)
         return
-    for module, forward in zip(modules, compiled, strict=True):
+    for (_,module), forward in zip(modules, compiled, strict=True):
+        stack.callback(setattr,module,'forward',module.forward)
         module.forward = forward
+    if context.is_main:
+        print(json.dumps({'compile_modules': [name for name,_ in modules]}),flush=True)
 
 
 def geometry_contract(cfg, digest):
@@ -401,7 +415,7 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
         optimizer = _optimizer(parameters,settings,context.device)
         accumulation = settings.get('accumulation_steps',1)
         scheduler = warmup_cosine(optimizer,settings,math.ceil(epoch_batches/accumulation))
-        ema = ModelEMA(model,settings.get('ema_decay',.999))
+        ema = ModelEMA(model,settings.get('ema_decay',.999),warmup=settings.get('ema_warmup',False))
         start, best, history = 0, None, []
         next_batch, progress = 0, None
         if old:
@@ -471,7 +485,7 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                         raise FloatingPointError('Nonfinite TRAIN loss')
                     loss.backward()
                 if final:
-                    torch.nn.utils.clip_grad_norm_(parameters,settings['clip_grad_norm'],error_if_nonfinite=True)
+                    grad_norm = torch.nn.utils.clip_grad_norm_(parameters,settings['clip_grad_norm'],error_if_nonfinite=True)
                     optimizer.step()
                     scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
@@ -486,17 +500,31 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                 if (index==next_batch or (index+1)%settings.get('report_every_updates',32)==0) and context.is_main:
                     loss_value = float(terms['loss'].detach())
                     report_end = time.perf_counter()
-                    print(json.dumps({'epoch':epoch+1,'batch':index+1,'update':ema.updates,
+                    sample = {'epoch':epoch+1,'batch':index+1,'update':ema.updates,
+                        'batches_per_epoch':epoch_batches,'total_epochs':settings['epochs'],
                         'loss':loss_value,'seconds_per_batch':(report_end-report_start)/report_batches,
-                        'gpu_peak_gib':torch.cuda.max_memory_allocated(context.device)/2**30 if cuda else None}),flush=True)
+                        'gpu_peak_gib':torch.cuda.max_memory_allocated(context.device)/2**30 if cuda else None,
+                        'gpu_peak_reserved_gib':torch.cuda.max_memory_reserved(context.device)/2**30 if cuda else None}
+                    if final:
+                        sample['gradient_norm']=float(grad_norm.detach())
+                    if 'jet_potential' in terms:
+                        sample['jet_potential']=float(terms['jet_potential'].detach())
+                    if 'start_residual' in terms:
+                        sample['start_residual']=float(terms['start_residual'].detach())
+                        sample['start_residual_rms_ratio']=float(terms['start_residual_rms_ratio'].detach())
+                    print(json.dumps(sample),flush=True)
                     report_start, report_batches = report_end, 0
                 interval = settings.get('save_every_updates',0)
                 if final and interval and ema.updates % interval == 0:
                     save_checkpoint(epoch,index+1,names,sums,batches)
             next_batch, progress = 0, None
             metrics, records, eligible, improved = {}, None, None, False
+            one_step, one_step_records = None, None
             if _should_validate(epoch,settings):
                 metrics, records = validate(ema.model,val.all_cases,cfg,context,run_dir,atlas,(paired,features))
+                if epoch == 0 and settings.get('val_first_epoch_compare_steps',False):
+                    one_step,one_step_records = validate(ema.model,val.all_cases,cfg,context,run_dir,
+                                                        atlas,(paired,features),steps=1)
                 eligible, score = soft_pareto(metrics,settings['baseline_psnr'],settings.get('psnr_tolerance',.5))
                 if isohat:
                     # A completed run always has a VAL-selected checkpoint.
@@ -508,6 +536,9 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
             reduced = context.sum([*sums.tolist(),batches])
             row = dict(epoch=epoch+1,**metrics,train={k:v/reduced[-1] for k,v in zip(names,reduced)},
                        selection_eligible=eligible,learning_rate=optimizer.param_groups[0]['lr'])
+            if one_step is not None:
+                row.update(val_one_step={key:one_step[key] for key in ('psnr','ssim')},
+                           val_two_minus_one={key:metrics[key]-one_step[key] for key in ('psnr','ssim')})
             history.append(row)
             save_checkpoint(epoch+1,0,[],None,0,improved)
 
@@ -515,6 +546,9 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                 atomic_save({'history':history,'selection':'SSIM soft Pareto; VAL only'},run_dir/'history.json',json_file=True)
                 if records is not None:
                     atomic_save({'metrics':metrics,'cases':records},run_dir/f'val_epoch_{epoch+1:04}.json',json_file=True)
+                if one_step is not None:
+                    atomic_save({'metrics':one_step,'cases':one_step_records},
+                                run_dir/f'val_epoch_{epoch+1:04}_one_step.json',json_file=True)
                 print(json.dumps(row),flush=True)
             context.main_call(save_history)
         return history[-1]

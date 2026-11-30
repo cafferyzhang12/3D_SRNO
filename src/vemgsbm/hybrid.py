@@ -146,23 +146,39 @@ class CrossSliceAttention(nn.Module):
         self.max_offset = max_offset
         self.relative_bias = nn.Parameter(torch.zeros(self.heads, 2*max_offset+1))
 
-    def _attention_bias(self, z, query):
-        positions = torch.arange(z, device=query.device)
+    def _attention_bias(self, z, device):
+        positions = torch.arange(z, device=device)
         offsets = positions[None, :] - positions[:, None]
         indices = offsets.clamp(-self.max_offset, self.max_offset) + self.max_offset
-        bias = self.relative_bias[:, indices].to(query).unsqueeze(0)
-        # Fused CUDA SDPA accepts a broadcast bias whose rows have aligned strides.
-        return F.pad(bias, (0, (-z) % 8))[..., :z] if query.is_cuda else bias
+        return self.relative_bias[:, indices].unsqueeze(0)
 
-    # Inductor can re-layout the additive bias in the CUDA SDPA backward.
-    # Keep the bias construction and its fused attention kernel in eager mode.
-    @torch.compiler.disable
+    def _attend(self, query, key, value, bias):
+        # The depth axis is short. Explicit attention lets Inductor fuse the
+        # scale, relative bias and softmax without a CUDA mask-stride contract.
+        if query.dtype == torch.float16:
+            with torch.autocast(query.device.type, enabled=False):
+                scores = query.float() @ key.float().transpose(-2, -1)
+        else:
+            scores = query @ key.transpose(-2, -1)
+        dtype = torch.float64 if scores.dtype == torch.float64 else torch.float32
+        scores = scores.to(dtype)*query.shape[-1]**-.5 + bias.to(dtype)
+        return scores.softmax(-1).to(value.dtype) @ value
+
     def forward(self,x):
         b,c,z,h,w = x.shape
         tokens = x.permute(0,3,4,2,1).reshape(b*h*w,z,c)
         qkv = self.qkv(self.norm(tokens)).reshape(b*h*w,z,3,self.heads,c//self.heads)
         q,k,v = qkv.permute(2,0,3,1,4).unbind(0)
-        attended = batched_attention(q, k, v, attention_bias=self._attention_bias(z, q))
+        bias = self._attention_bias(z, q.device)
+        # Long scans retain variable depth. Bound temporary score matrices when
+        # depth is much larger than the default seven-slice patch.
+        sites_per_batch = max(1, 2**25//(self.heads*z*z))
+        if len(q) > sites_per_batch:
+            attended = torch.cat([self._attend(*parts, bias)
+                                  for parts in zip(q.split(sites_per_batch), k.split(sites_per_batch),
+                                                   v.split(sites_per_batch), strict=True)])
+        else:
+            attended = self._attend(q, k, v, bias)
         attended = attended.transpose(1,2).reshape_as(tokens)
         attended = self.projection(attended).reshape(b,h,w,z,c).permute(0,4,3,1,2)
         return x+self.scale.to(attended)*attended

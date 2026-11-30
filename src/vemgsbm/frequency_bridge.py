@@ -61,6 +61,23 @@ def sample_frequency_bridge(target, sigma_max=0., time=None, *, initial=None,
     return state, t, noise * active
 
 
+def self_conditioned_bridge_state(clean, *, sigma=0., noise_fraction=.5, preserve_ll=False):
+    """Detached Euler midpoint, optionally perturbed for a subset of TRAIN items."""
+    _sigma(sigma)
+    if not 0 <= noise_fraction <= .5:
+        raise ValueError('At most half the bridge items may use training noise')
+    time = .5
+    # Euler from X0=0 with dt=1/2 yields this midpoint at deployment.
+    state = time*clean.detach().float()
+    count = int(len(state)*noise_fraction) if sigma else 0
+    if count:
+        rows = torch.randperm(len(state), device=state.device)[:count]
+        residual = state[:, int(preserve_ll):]
+        noise = residual.new_empty(count, *residual.shape[1:]).normal_()
+        residual.index_add_(0, rows, noise, alpha=sigma*math.sqrt(time*(1-time)))
+    return state, time
+
+
 def frequency_velocity(state, endpoint, epsilon, time, sigma_max=0., *,
                        temperature=0., time_min=1.e-3):
     """Marginal current velocity plus controlled-diffusion score correction.

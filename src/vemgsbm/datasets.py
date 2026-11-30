@@ -49,14 +49,17 @@ def training_data(cfg, case_inventory=None, *, return_base=True, fast_trusted=Fa
         datasets = []
         for split, budget_key in (("train", "samples_per_epoch"), ("val", "val_samples_per_epoch")):
             roots = data[split]
+            cache_dir = data.get("memmap_dir") if split == "train" else None
             dataset = PairedMRIPatchDataset(
                 project_path(roots["root_lq"]), project_path(roots["root_hq"]), split,
                 scale=data["scale"], patch_size=tuple(data["patch_size"]),
                 samples_per_volume=cfg["train"]["train_samples" if split == "train" else "val_samples"],
                 samples_per_epoch=cfg["train"].get(budget_key), seed=seed, cases=cases[split],
                 return_base=return_base, fast_trusted=fast_trusted and split == "train",
-                augment=data.get("augment", False))
+                augment=data.get("augment", False),
+                memmap_dir=project_path(cache_dir) if cache_dir else None)
             print(json.dumps({"split": split, "epoch_patches": len(dataset),
+                              "storage": "uint8_memmap" if cache_dir else "png",
                               "skipped_cases": dataset.skipped_cases}), flush=True)
             datasets.append(dataset)
         return datasets[0], datasets[1], digest, identity
