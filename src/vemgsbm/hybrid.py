@@ -640,8 +640,21 @@ class IsoHATBridge25D(nn.Module):
         else:
             raise ValueError("gradient_checkpointing must be a boolean, refinement_only or a partial group count")
         self.gradient_checkpointing = mode
-        # Center one checkpoint in each equally spaced interval of the trunk.
-        self.lr_encoder.checkpoint_groups = frozenset((2*index+1)*groups//(2*count) for index in range(count))
+        # OCAB retains an extra set of full-grid activations. Prefer its larger
+        # windows, then space checkpoints evenly among groups of equal cost.
+        # Uniform v3 trunks still use the original evenly spaced schedule.
+        tiers = {}
+        for index, group in enumerate(self.lr_encoder.groups):
+            priority = isinstance(group.overlap, OverlappingCrossAttention25D), group.regular.window_size
+            tiers.setdefault(priority, []).append(index)
+        selected = []
+        for priority in sorted(tiers, reverse=True):
+            if len(selected) == count:
+                break
+            indices = tiers[priority]
+            take = min(len(indices), count-len(selected))
+            selected.extend(indices[(2*i+1)*len(indices)//(2*take)] for i in range(take))
+        self.lr_encoder.checkpoint_groups = frozenset(selected)
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys,
                               unexpected_keys, error_msgs):

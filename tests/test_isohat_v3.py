@@ -204,8 +204,9 @@ def test_mixed_graph_supports_new_z_xy_shapes_and_runtime_checkpoint_switch():
     compiled = torch.compile(model.lr_encoder, backend='eager', fullgraph=True)
     first = torch.rand(1,1,7,4,5)
     torch.testing.assert_close(compiled(first), model.lr_encoder(first))
-    model.set_gradient_checkpointing('refinement_only')
-    assert not model.lr_encoder.checkpoint_groups
+    assert model.lr_encoder.checkpoint_groups == {1}
+    model.set_gradient_checkpointing(True)
+    assert model.lr_encoder.checkpoint_groups == {0,1}
     assert tuple(id(p) for p in model.parameters()) == original_parameters
     second = torch.rand(1,1,5,8,10)
     actual = compiled(second)
@@ -213,6 +214,31 @@ def test_mixed_graph_supports_new_z_xy_shapes_and_runtime_checkpoint_switch():
     torch.testing.assert_close(actual, model.lr_encoder(second))
     actual.square().mean().backward()
     assert all(p.grad is not None and p.grad.isfinite().all() for p in model.lr_encoder.parameters())
+
+
+def test_mixed_checkpoint_policy_prefers_ocab_and_larger_windows():
+    settings = dict(dim=8, groups=6, heads=2, bridge_width=8, refine_width=4)
+    mixed = IsoHATBridge25D(**settings, window_sizes=[8,16,8,16,8,16],
+                            use_overlap=[False,True,False,True,False,True], gradient_checkpointing=1)
+    assert mixed.lr_encoder.checkpoint_groups == {3}
+    mixed.set_gradient_checkpointing(2)
+    assert mixed.lr_encoder.checkpoint_groups == {1,5}
+    mixed.set_gradient_checkpointing(4)
+    assert mixed.lr_encoder.checkpoint_groups == {1,2,3,5}
+    mixed.set_gradient_checkpointing('refinement_only')
+    assert not mixed.lr_encoder.checkpoint_groups
+
+    # First compare overlap and then window size within the same tier.
+    different = IsoHATBridge25D(**settings, window_sizes=[4,16,8,8,8,4],
+                                use_overlap=[True,True,False,False,False,False], gradient_checkpointing=1)
+    assert different.lr_encoder.checkpoint_groups == {1}
+    different.set_gradient_checkpointing(2)
+    assert different.lr_encoder.checkpoint_groups == {0,1}
+
+    uniform = IsoHATBridge25D(**settings)
+    for count in range(1,6):
+        uniform.set_gradient_checkpointing(count)
+        assert uniform.lr_encoder.checkpoint_groups == {(2*i+1)*6//(2*count) for i in range(count)}
 
 
 @pytest.mark.parametrize('options,match', [({'window_sizes': []}, 'window_sizes'),

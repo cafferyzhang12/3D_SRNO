@@ -34,7 +34,7 @@ model:
   state_codec: pixel_unshuffle
   refine_width: 24
   gradient_checkpointing: 2
-  refinement_chunk: 16
+  refinement_chunk: 8
 train:
   epochs: 22
   schedule_epochs: 22

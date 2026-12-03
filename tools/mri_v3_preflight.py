@@ -22,7 +22,7 @@ GIB = 2**30
 PEAK_LIMIT = 68 * GIB
 CANDIDATES = ((32, 3), (48, 4), (28, 2), (32, 4))
 PROGRESSIVE_CANDIDATES = (
-    ((48, 2), (48, 1), (32, 1), (32, 2)),
+    ((32, 2), (48, 3), (48, 4), (32, 3)),
     ((12, 2), (8, 2), (8, 1), (4, 2)),
 )
 STAGES = ('dataloader_h2d', 'lr_encoder', 'bridge_head', 'pixel_refinement',
