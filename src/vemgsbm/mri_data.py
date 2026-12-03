@@ -506,7 +506,7 @@ class PairedMRIPatchDataset(Dataset):
     def __init__(self, root_lq, root_hq, split, scale=4, patch_size=(5, 128, 128),
                  samples_per_volume=32, seed=42, cases=None, samples_per_epoch=None,
                  return_base: bool = True, fast_trusted: bool = False, augment: bool = False,
-                 memmap_dir: str | Path | None = None, **index_options):
+                 memmap_dir: str | Path | None = None, *, require_full_plane=False, **index_options):
         if split not in {"train", "val", "test"}:
             raise ValueError("MRI split must be train, val, or test")
         if memmap_dir is not None and split != "train":
@@ -538,10 +538,13 @@ class PairedMRIPatchDataset(Dataset):
         self._memmap_pid = None
         self._windows = []
         depth, height, width = self.patch_size
+        expected_xy = (height // scale, width // scale)
         for case in self.all_cases:
             if case.hq is None or case.scale != scale:
                 raise ValueError("MRI training requires paired cases with matching xy scale")
-            if case.lr_shape[0] < height // scale or case.lr_shape[1] < width // scale:
+            if require_full_plane and tuple(case.lr_shape) != expected_xy:
+                raise ValueError(f"MRI case {case.id} has LR shape {case.lr_shape}; a full plane requires {expected_xy}")
+            if case.lr_shape[0] < expected_xy[0] or case.lr_shape[1] < expected_xy[1]:
                 raise ValueError(f"MRI case {case.id} is smaller than the configured XY patch")
             starts = [start for low, high in case.runs for start in range(low, high - depth + 1)]
             if not starts:

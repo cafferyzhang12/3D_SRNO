@@ -21,12 +21,12 @@ def _packer():
     return module
 
 
-def _case(root, name, shape=(6, 7), rgb=False):
+def _case(root, name, shape=(6, 7), rgb=False, scale=2, frames=(0, 1, 2, 7, 8, 9)):
     rng = np.random.default_rng(391)
-    for kind, factor in (("lq", 1), ("hq", 2)):
+    for kind, factor in (("lq", 1), ("hq", scale)):
         directory = root / kind / name
         directory.mkdir(parents=True)
-        for number in (0, 1, 2, 7, 8, 9):
+        for number in frames:
             plane = rng.integers(17, 233, tuple(s * factor for s in shape), dtype=np.uint8)
             if rgb:
                 plane = np.repeat(plane[..., None], 3, axis=-1)
@@ -121,3 +121,29 @@ def test_memmap_refuses_manifest_or_content_corruption(tmp_path):
     path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match="manifest differs"):
         PairedMRIPatchDataset(lq, hq, "train", scale=2, patch_size=(3, 8, 8), cases=cases, memmap_dir=cache)
+
+
+def test_full_plane_sampling_reuses_memmap_and_pair_augmentation(tmp_path, monkeypatch):
+    _case(tmp_path, 'native', shape=(128,128), scale=4, frames=range(7))
+    lq, hq = tmp_path/'lq', tmp_path/'hq'
+    cases = index_cases(lq,hq,scale=4)
+    cache = tmp_path/'cache'
+    _packer().pack_train_memmap(cases,cache,workers=1)
+    common = dict(scale=4,patch_size=(5,512,512),cases=cases,augment=True,
+                  return_base=False,require_full_plane=True,samples_per_epoch=4)
+    reference = PairedMRIPatchDataset(lq,hq,'train',**common)[3,1]
+    assert reference['lr'].shape == (1,5,128,128)
+    assert reference['hr'].shape == (1,5,512,512)
+
+    def no_png(*args,**kwargs):
+        raise AssertionError('Stage 2 should reuse the mapped data')
+
+    monkeypatch.setattr('vemgsbm.mri_data.read_plane',no_png)
+    patch = PairedMRIPatchDataset(lq,hq,'train',scale=4,patch_size=(7,256,256),
+                                  cases=cases,memmap_dir=cache,return_base=False)[0]
+    assert patch['lr'].shape == (1,7,64,64)
+    mapped = PairedMRIPatchDataset(lq,hq,'train',memmap_dir=cache,**common)[3,1]
+    for key in ('lr','hr'):
+        torch.testing.assert_close(mapped[key],reference[key],rtol=0,atol=0)
+    with pytest.raises(ValueError,match='full plane requires'):
+        PairedMRIPatchDataset(lq,hq,'train',memmap_dir=cache,**{**common,'patch_size':(5,256,256)})

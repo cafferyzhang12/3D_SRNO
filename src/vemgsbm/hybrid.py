@@ -10,6 +10,17 @@ from .models import batch_time
 from .momentum.model import HaarXY
 
 
+def _online_eb_kwargs(model, tau, variance, maximum):
+    options = {'tau_eb': model.eb_tau if tau is None else tau}
+    variance = getattr(model,'eb_noise_variance',None) if variance is None else variance
+    maximum = getattr(model,'max_geometry_update',None) if maximum is None else maximum
+    if variance is not None:
+        options['noise_variance'] = variance
+    if maximum is not None:
+        options['max_geometry_update'] = maximum
+    return options
+
+
 def batched_attention(query, key, value, max_batch=16384, *, attention_bias=None):
     """SDPA over independent sequences without exceeding CUDA launch grids.
 
@@ -395,7 +406,8 @@ class HybridWaveletNAFNet25D(nn.Module):
 
     @torch.no_grad()
     def restore(self,lr,base=None,steps=8,sigma=None,generator=None,atlas=None,noise_steps=None,
-                sampler_type=None,solver=None,initial_state=None):
+                sampler_type=None,solver=None,initial_state=None,*,eb_tau=None,eb_noise_variance=None,
+                max_geometry_update=None):
         from .frequency_bridge import integrate_frequency_bridge
         base = self.prepare_base(lr)
         state = self.initial_state(lr,base,generator) if initial_state is None else initial_state
@@ -405,7 +417,8 @@ class HybridWaveletNAFNet25D(nn.Module):
         if self.frequency_split:
             curvature = ((lambda x,t:atlas.curvature_drift(x,lr))
                          if atlas is not None and self.sigma_bridge else None)
-            shrink = (lambda x,t:atlas.inference_refine(x,lr,tau_eb=self.eb_tau)
+            eb_options = _online_eb_kwargs(self,eb_tau,eb_noise_variance,max_geometry_update)
+            shrink = (lambda x,t:atlas.inference_refine(x,lr,**eb_options)
                       if t >= getattr(self,'online_geometry_start',1.) else x) if atlas is not None else None
             residual = integrate_frequency_bridge(lambda x,t:self(x,condition,t,trusted_time=True),state,steps,
                 sigma_max=self.sigma_bridge,sampler_type=sampler_type or self.sampler_type,
@@ -499,13 +512,17 @@ class _GatedChannelAttention25D(nn.Module):
 
 class RHAG25D(nn.Module):
     """Residual hybrid attention with full XY resolution and local Z fusion."""
-    def __init__(self, dim, heads=4, window_size=16):
+    def __init__(self, dim, heads=4, window_size=16, use_overlap=True):
         super().__init__()
+        if type(window_size) is not int or window_size < 4 or window_size % 2:
+            raise ValueError("RHAG requires an even window size of at least four")
+        if type(use_overlap) is not bool:
+            raise ValueError("RHAG use_overlap must be a boolean")
         self.regular = WindowAttention25D(dim, heads, window_size)
         self.regular_cab = _GatedChannelAttention25D(dim)
         self.shifted = WindowAttention25D(dim, heads, window_size, shifted=True)
         self.shifted_cab = _GatedChannelAttention25D(dim)
-        self.overlap = OverlappingCrossAttention25D(dim, heads, window_size)
+        self.overlap = OverlappingCrossAttention25D(dim, heads, window_size) if use_overlap else nn.Identity()
         self.cross_slice = CrossSliceAttention(dim, heads)
         self.local_3d = nn.Conv3d(dim, dim, (3,3,3), padding=1, groups=dim)
         self.project = nn.Conv3d(dim, dim, 1)
@@ -520,14 +537,13 @@ class RHAG25D(nn.Module):
 
 
 class _IsoHATEncoder25D(nn.Module):
-    def __init__(self, dim, groups, heads, window_size, checkpoint_groups):
+    def __init__(self, dim, heads, window_sizes, use_overlap):
         super().__init__()
         self.stem = nn.Conv3d(1, dim, (3,3,3), padding=1)
-        self.groups = nn.ModuleList(RHAG25D(dim, heads, window_size) for _ in range(groups))
+        self.groups = nn.ModuleList(RHAG25D(dim, heads, size, overlap)
+                                    for size, overlap in zip(window_sizes, use_overlap, strict=True))
         self.project = nn.Conv3d(dim, dim, 1)
-        # Center one checkpoint in each equally spaced interval of the trunk.
-        self.checkpoint_groups = frozenset(
-            (2*index+1)*groups//(2*checkpoint_groups) for index in range(checkpoint_groups))
+        self.checkpoint_groups = frozenset()
 
     def forward(self, lr):
         if lr.ndim != 5 or lr.shape[1] != 1:
@@ -551,25 +567,29 @@ class IsoHATBridge25D(nn.Module):
                  state_codec="pixel_unshuffle", sigma_bridge=0., use_band_whitening=True,
                  frequency_split=True, sampler_type="ode", solver="euler", temperature=0.,
                  gradient_checkpointing=True, base_interpolation="bicubic", refinement_chunk=4,
-                 bridge_width=64):
+                 bridge_width=64, *, window_sizes=None, use_overlap=True, bridge_blocks=1,
+                 bridge_window_size=8):
         super().__init__()
         if (any(type(value) is not int or value < 1 for value in (dim, groups, window_size, heads, refine_width, bridge_width))
                 or dim % heads or window_size < 4 or window_size % 2):
             raise ValueError("Invalid IsoHAT widths, groups, heads or window size")
+        if window_sizes is None:
+            window_sizes = (window_size,)*groups
+        elif not isinstance(window_sizes, (list, tuple)) or len(window_sizes) != groups:
+            raise ValueError("IsoHAT window_sizes must have one window size per group")
+        if type(use_overlap) is bool:
+            use_overlap = (use_overlap,)*groups
+        elif not isinstance(use_overlap, (list, tuple)) or len(use_overlap) != groups:
+            raise ValueError("IsoHAT use_overlap must be a boolean or specify one flag per group")
+        if (type(bridge_blocks) is not int or bridge_blocks not in (1,2)
+                or type(bridge_window_size) is not int or bridge_window_size < 1):
+            raise ValueError("IsoHAT requires one or two bridge blocks and a positive bridge window size")
         if not frequency_split or sigma_bridge != 0. or sampler_type != "ode" or temperature != 0.:
             raise ValueError("IsoHAT requires a deterministic ODE bridge")
         if solver not in {"euler", "heun"} or base_interpolation not in {"bicubic", "lanczos", "bilinear"}:
             raise ValueError("Invalid IsoHAT solver or base interpolation")
         if state_codec not in {"pixel_unshuffle", "haar"}:
             raise ValueError("IsoHAT state_codec must be pixel_unshuffle or haar")
-        if type(gradient_checkpointing) is bool:
-            checkpoint_groups = groups if gradient_checkpointing else 0
-        elif gradient_checkpointing == "refinement_only":
-            checkpoint_groups = 0
-        elif type(gradient_checkpointing) is int and 0 < gradient_checkpointing < groups:
-            checkpoint_groups = gradient_checkpointing
-        else:
-            raise ValueError("gradient_checkpointing must be a boolean, refinement_only or a partial group count")
         if refinement_chunk is not None and (type(refinement_chunk) is not int or refinement_chunk < 1):
             raise ValueError("refinement_chunk must be a positive batch size or None")
 
@@ -578,7 +598,6 @@ class IsoHATBridge25D(nn.Module):
         self.frequency_split = True
         self.sampler_type, self.solver = sampler_type, solver
         self.base_interpolation = base_interpolation
-        self.gradient_checkpointing = gradient_checkpointing
         self.refinement_chunk = refinement_chunk
         self.eb_tau = .1
         self.online_geometry_start = 1.
@@ -593,17 +612,36 @@ class IsoHATBridge25D(nn.Module):
         self.register_buffer("state_std", torch.ones(1, 16, 1, 1, 1))
         self.register_buffer("band_stats_ready", torch.tensor(self._band_stats_ready))
 
-        self.lr_encoder = _IsoHATEncoder25D(dim, groups, heads, window_size, checkpoint_groups)
+        self.lr_encoder = _IsoHATEncoder25D(dim, heads, window_sizes, use_overlap)
+        self.set_gradient_checkpointing(gradient_checkpointing)
         self.condition = nn.Conv3d(dim, bridge_width, 1)
         self.state = nn.Conv3d(16, bridge_width, (1,3,3), padding=(0,1,1))
         self.norm = ChannelNorm(bridge_width)
         self.time = nn.Sequential(nn.Linear(4, bridge_width), nn.SiLU(), nn.Linear(bridge_width, 2*bridge_width))
         self.bridge = _GatedChannelAttention25D(bridge_width)
+        if bridge_blocks == 2:
+            self.bridge = nn.Sequential(self.bridge, WindowAttention25D(bridge_width, heads, bridge_window_size),
+                                        _GatedChannelAttention25D(bridge_width))
         self.endpoint = nn.Conv3d(bridge_width, 16, (1,3,3), padding=(0,1,1))
         self.refinement = PixelRefinement(bridge_width, refine_width)
         for head in (self.endpoint, self.refinement.output):
             nn.init.normal_(head.weight, std=1.e-3)
             nn.init.zeros_(head.bias)
+
+    def set_gradient_checkpointing(self, mode):
+        """Change training recomputation without rebuilding the model or optimizer."""
+        groups = len(self.lr_encoder.groups)
+        if type(mode) is bool:
+            count = groups if mode else 0
+        elif mode == "refinement_only":
+            count = 0
+        elif type(mode) is int and 0 < mode < groups:
+            count = mode
+        else:
+            raise ValueError("gradient_checkpointing must be a boolean, refinement_only or a partial group count")
+        self.gradient_checkpointing = mode
+        # Center one checkpoint in each equally spaced interval of the trunk.
+        self.lr_encoder.checkpoint_groups = frozenset((2*index+1)*groups//(2*count) for index in range(count))
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys,
                               unexpected_keys, error_msgs):
@@ -707,7 +745,8 @@ class IsoHATBridge25D(nn.Module):
 
     @torch.no_grad()
     def restore(self, lr, base=None, steps=2, sigma=None, generator=None, atlas=None, noise_steps=None,
-                sampler_type=None, solver=None, initial_state=None):
+                sampler_type=None, solver=None, initial_state=None, *, eb_tau=None, eb_noise_variance=None,
+                max_geometry_update=None):
         from .frequency_bridge import integrate_frequency_bridge
 
         if sampler_type not in {None, "ode"} or sigma not in {None, 0.} or noise_steps is not None:
@@ -717,6 +756,7 @@ class IsoHATBridge25D(nn.Module):
         if state.shape != (len(lr), 16, *lr.shape[2:]):
             raise ValueError("Initial state shape differs from native LR grid")
         condition = self.lr_encoder(lr)
+        eb_options = _online_eb_kwargs(self,eb_tau,eb_noise_variance,max_geometry_update)
 
         def predict(value, time):
             return self(value, condition, time, trusted_time=True)
@@ -725,7 +765,7 @@ class IsoHATBridge25D(nn.Module):
             if time < self.online_geometry_start:
                 return value
             haar = self.to_atlas_coefficients(value)
-            refined = atlas.inference_refine(haar, lr, tau_eb=self.eb_tau)
+            refined = atlas.inference_refine(haar, lr, **eb_options)
             return self.from_atlas_coefficients(torch.cat((haar[:, :1], refined[:, 1:]), dim=1))
 
         endpoint, features = integrate_frequency_bridge(

@@ -1,3 +1,4 @@
+import copy
 import json
 import random
 from types import SimpleNamespace
@@ -117,6 +118,102 @@ def test_mid_epoch_resume_restores_used_patches_rng_optimizer_and_ema(tmp_path, 
     best = run_dir / "best.pt"
     mri_v2_train.run("ignored", device="cpu", resume=best, evaluate=True)
     assert json.loads((run_dir / "final_val.json").read_text())["checkpoint_sha256"] == fingerprint(best)
+
+
+@pytest.mark.parametrize('save_stage,save_cursor', [(1,0), (2,1)])
+def test_two_stage_training_resume_and_shared_validation(tmp_path, monkeypatch, save_stage, save_cursor):
+    settings = dict(epochs=1,batch_size=2,workers=0,accumulation_steps=2,
+                    seed=17,threads=1,learning_rate=.1,warmup_epochs=0,clip_grad_norm=1.,
+                    baseline_psnr=32.,save_every_updates=1,val_every_epochs=2,val_final_epochs=0)
+    settings['stage2'] = dict(epochs=2,samples_per_epoch=5,batch_size=3,accumulation_steps=1,
+                              learning_rate=.023,patch_size=[5,512,512],loss={'ssim':1.2},
+                              gradient_checkpointing=2,refinement_chunk=4)
+    cfg = dict(run_dir=str(tmp_path/'reference'),train=settings,loss={'ssim':.85,'charbonnier':1.},
+               model={'architecture':'IsoHATBridge25D','gradient_checkpointing':1,'refinement_chunk':8},
+               perceptual={'weights_dir':str(tmp_path)},base_interpolation='bicubic',
+               data={'scale':4,'patch_size':[7,256,256]},evaluation={'patch_size':[5,512,512]})
+    original_cfg = copy.deepcopy(cfg)
+    train, full = TinyDataset(), TinyDataset()
+    train.patch_size, full.patch_size = cfg['data']['patch_size'], settings['stage2']['patch_size']
+    train.cases = full.cases = [SimpleNamespace(id='train')]
+    calls, stage_optimizers = [], []
+
+    class ProgressiveModel(TinyModel):
+        gradient_checkpointing = 1
+        refinement_chunk = 8
+
+        def set_gradient_checkpointing(self, value):
+            self.gradient_checkpointing = value
+
+    class ProgressiveObjective(TinyObjective):
+        def __init__(self, model, stage_cfg, atlas, paired):
+            super().__init__(model,stage_cfg,atlas,paired)
+            calls.append(('loss',stage_cfg['loss']['ssim'],model.gradient_checkpointing,model.refinement_chunk))
+
+        def set_epoch(self, epoch):
+            pass
+
+    monkeypatch.setattr(mri_v2_train,'read_config',lambda _: cfg)
+    monkeypatch.setattr(mri_v2_train,'make_model',lambda _: ProgressiveModel())
+    monkeypatch.setattr(mri_v2_train,'V2Objective',ProgressiveObjective)
+    monkeypatch.setattr(mri_v2_train,'training_data',lambda *args,**kwargs:
+                        (train, train, 'digest', [{'split':'train'}]))
+
+    def build_full(stage_cfg, split, cases, **kwargs):
+        assert split == 'train' and cases is train.all_cases
+        assert stage_cfg['data']['patch_size'] == [7,256,256]
+        assert stage_cfg['train']['patch_size'] == [5,512,512]
+        assert stage_cfg['train']['require_full_plane']
+        return full
+
+    monkeypatch.setattr(mri_v2_train,'build_mri_split_dataset',build_full)
+    monkeypatch.setattr(mri_v2_train,'prepare_train_geometry',lambda *args: {
+        'statistics':{},'jetatlas':None,'contract':mri_v2_train.geometry_contract(cfg,'digest'),
+    })
+    monkeypatch.setattr(mri_perceptual,'load_extractors',lambda *args: (torch.nn.Identity(),None))
+
+    def validate(model,cases,validation_cfg,*args):
+        assert validation_cfg['data']['patch_size'] == [7,256,256]
+        assert mri_v2_train.evaluation_config(validation_cfg)['data']['patch_size'] == [5,512,512]
+        calls.append(('val',float(model.weight.detach())))
+        return dict(psnr=32.,ssim=.95,lpips=.01,fid=1.), []
+
+    create_optimizer = mri_v2_train._optimizer
+
+    def optimizer(params, stage_settings, device):
+        stage_optimizers.append((stage_settings['learning_rate'],float(params[0].detach())))
+        return create_optimizer(params,stage_settings,device)
+
+    monkeypatch.setattr(mri_v2_train,'validate',validate)
+    monkeypatch.setattr(mri_v2_train,'_optimizer',optimizer)
+    result = mri_v2_train.run('ignored',device='cpu')
+    reference = load_checkpoint(tmp_path/'reference'/'last.pt')
+    assert cfg == original_cfg
+    assert [x for x in calls if x[0] == 'loss'] == [('loss',.85,1,8),('loss',1.2,2,4)]
+    assert len([x for x in calls if x[0] == 'val']) == 3
+    assert stage_optimizers == [(.1,1.),(.023,calls[1][1])]
+    assert [row['stage'] for row in reference['history']] == [1,2,2]
+    assert reference['ema_updates'] == 6
+    assert all((tmp_path/'reference'/f'val_epoch_{i:04}.json').is_file() for i in range(1,4))
+
+    cfg['run_dir'] = str(tmp_path/'interrupted')
+    save = mri_v2_train.atomic_save
+
+    def interrupt(value,path,**kwargs):
+        save(value,path,**kwargs)
+        if path.name == 'last.pt' and (value['stage'],value['next_batch']) == (save_stage,save_cursor):
+            raise InterruptedError('simulated stage interruption')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mri_v2_train,'atomic_save',interrupt)
+        with pytest.raises(InterruptedError,match='simulated stage interruption'):
+            mri_v2_train.run('ignored',device='cpu')
+    last = tmp_path/'interrupted'/'last.pt'
+    assert mri_v2_train.run('ignored',device='cpu',resume=last) == result
+    resumed = load_checkpoint(last)
+    for key in ('epoch','stage','history','ema_updates','model','ema_model','optimizer','scheduler'):
+        assert resumed[key] == reference[key]
+    assert all((last.parent/f'val_epoch_{i:04}.json').is_file() for i in range(1,4))
 
 
 def test_perceptual_observer_reuses_decoded_hq_without_changing_metrics(monkeypatch):

@@ -1,7 +1,9 @@
 import pytest
 import torch
 
-from vemgsbm.hybrid import IsoHATBridge25D, OverlappingCrossAttention25D, PixelUnshuffleXY, RHAG25D
+from vemgsbm.hybrid import (IsoHATBridge25D, OverlappingCrossAttention25D,
+                           PixelUnshuffleXY, RHAG25D, WindowAttention25D)
+from vemgsbm.mri_v2 import make_model
 
 
 def small_model(**options):
@@ -145,3 +147,78 @@ def test_partial_checkpointing_matches_plain_trunk_gradients(monkeypatch):
     actual.square().mean().backward()
     for parameter, reference in zip(partial.lr_encoder.parameters(), plain.lr_encoder.parameters(), strict=True):
         torch.testing.assert_close(parameter.grad, reference.grad)
+
+
+def test_mixed_windows_and_selective_overlap_preserve_all_slice_and_shifted_blocks():
+    settings = dict(architecture='IsoHATBridge25D', dim=8, groups=6, heads=2,
+                    bridge_width=8, refine_width=4)
+    sizes = [8,16,8,16,8,16]
+    flags = [False,True,False,True,False,True]
+    cfg = {'model': dict(settings, window_sizes=sizes, use_overlap=flags), 'sampling': {'steps': 2}}
+    mixed = make_model(cfg)
+    for index, (block, size, use_overlap) in enumerate(zip(mixed.lr_encoder.groups, sizes, flags, strict=True)):
+        assert block.regular.window_size == block.shifted.window_size == size
+        assert block.shifted.shifted
+        assert isinstance(block.overlap, OverlappingCrossAttention25D) == use_overlap
+        assert block.local_3d.kernel_size == (3,3,3)
+        assert block.cross_slice.relative_bias.requires_grad
+        assert any(key.startswith(f'lr_encoder.groups.{index}.overlap.') for key in mixed.state_dict()) == use_overlap
+
+    # Old configurations still construct a strict-loadable v3.0 state layout.
+    old = make_model({'model': settings, 'sampling': {'steps': 2}})
+    explicit = make_model({'model': dict(settings, window_sizes=[16]*6, use_overlap=[True]*6,
+                                         bridge_blocks=1), 'sampling': {'steps': 2}})
+    assert 'bridge.norm.weight' in old.state_dict()
+    explicit.load_state_dict(old.state_dict(), strict=True)
+    for block in explicit.lr_encoder.groups:
+        assert isinstance(block.overlap, OverlappingCrossAttention25D) and block.overlap.window_size == 16
+
+
+def test_spatial_bridge_96_backpropagates_through_both_gated_blocks_and_attention():
+    model = IsoHATBridge25D(dim=8, groups=1, heads=4, window_size=4, use_overlap=False,
+                            bridge_width=96, bridge_blocks=2, bridge_window_size=8,
+                            refine_width=4, use_band_whitening=False, gradient_checkpointing=False)
+    model.train()
+    lr = torch.rand(2,1,3,9,10)
+    condition = model.lr_encoder(lr)
+    base = model.prepare_base(lr)
+    state = model.initial_state(lr, base)
+    start, _ = model(state, condition, 0.)
+    endpoint, features = model(.5*start.detach(), condition, .5)
+    assert endpoint.shape == (2,16,3,9,10) and features.shape == (2,96,3,9,10)
+    assert isinstance(model.bridge[1], WindowAttention25D) and model.bridge[1].window_size == 8
+    assert not torch.equal(endpoint, start)
+    prediction = model.decode_prediction(endpoint, base, condition, bridge_features=features)
+    assert prediction.shape == (2,1,3,36,40)
+    prediction.square().mean().backward()
+    for p in (model.bridge[0].project.weight, model.bridge[1].qkv.weight, model.bridge[2].project.weight,
+              model.time[0].weight, model.endpoint.weight, model.refinement.first.weight):
+        assert p.grad is not None and p.grad.isfinite().all() and p.grad.abs().sum() > 0
+
+
+def test_mixed_graph_supports_new_z_xy_shapes_and_runtime_checkpoint_switch():
+    model = IsoHATBridge25D(dim=4, groups=2, heads=1, window_sizes=[4,8], use_overlap=[False,True],
+                            bridge_width=8, bridge_blocks=2, bridge_window_size=4,
+                            refine_width=4, gradient_checkpointing=1).train()
+    original_parameters = tuple(id(p) for p in model.parameters())
+    compiled = torch.compile(model.lr_encoder, backend='eager', fullgraph=True)
+    first = torch.rand(1,1,7,4,5)
+    torch.testing.assert_close(compiled(first), model.lr_encoder(first))
+    model.set_gradient_checkpointing('refinement_only')
+    assert not model.lr_encoder.checkpoint_groups
+    assert tuple(id(p) for p in model.parameters()) == original_parameters
+    second = torch.rand(1,1,5,8,10)
+    actual = compiled(second)
+    assert actual.shape == (1,4,5,8,10)
+    torch.testing.assert_close(actual, model.lr_encoder(second))
+    actual.square().mean().backward()
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in model.lr_encoder.parameters())
+
+
+@pytest.mark.parametrize('options,match', [({'window_sizes': []}, 'window_sizes'),
+                                          ({'window_sizes': [7]}, 'even window'),
+                                          ({'use_overlap': [1]}, 'boolean'),
+                                          ({'bridge_blocks': True}, 'bridge blocks')])
+def test_invalid_isohat_architecture_overrides_fail_early(options, match):
+    with pytest.raises(ValueError, match=match):
+        small_model(**options)

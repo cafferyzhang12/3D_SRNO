@@ -20,7 +20,7 @@ mri_v3_environment
     timeout 7m "$GSBM_PYTHON" -m pytest -q --basetemp "$GSBM_SCRATCH_DIR/pytest" -p no:cacheprovider \
         --junitxml "$MRI_V3_SCRATCH/pytest.xml"
 )
-"$GSBM_PYTHON" tools/mri_v3_preflight.py --config configs/mri_v3_isohat_bridge_jetatlas.yaml \
+"$GSBM_PYTHON" tools/mri_v3_preflight.py --config "${MRI_V3_CONFIG:-configs/mri_v3_isohat_bridge_jetatlas.yaml}" \
     --inventory "$MRI_CASE_INVENTORY" --scratch "$MRI_V3_SCRATCH" \
     --run-dir "$MRI_V3_RUN_DIR" --weights "$MRI_PERCEPTUAL_WEIGHTS" \
     --geometry "$MRI_TRAIN_GEOMETRY"

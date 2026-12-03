@@ -16,7 +16,7 @@ import torch
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler
 
-from .datasets import training_data
+from .datasets import build_mri_split_dataset, training_data
 from .distributed import initialize_distributed
 from .mri_v2 import V2Objective, is_isohat, make_model, soft_pareto, inference_predictor
 from .runtime import atomic_save, fingerprint, read_config, project_path, load_checkpoint, setup
@@ -61,6 +61,54 @@ def _should_validate(epoch, settings):
             or completed == 1 and settings.get("val_first_epoch", False)
             or completed % settings.get("val_every_epochs", 1) == 0
             or completed > settings["epochs"] - settings.get("val_final_epochs", 10))
+
+
+def _check_patch(value, scale, name):
+    if (not isinstance(value, (list, tuple)) or len(value) != 3
+            or any(type(n) is not int or n < 1 for n in value)
+            or any(n % scale for n in value[1:])):
+        raise ValueError(f'{name} must contain positive ZYX sizes with XY divisible by scale')
+
+
+def training_stage_config(cfg, stage):
+    """Project stage-specific optimizer, loader and memory settings from the run config."""
+    if stage == 1:
+        return cfg
+    if stage != 2 or not is_isohat(cfg) or not isinstance(cfg['train'].get('stage2'), dict):
+        raise ValueError('Stage 2 requires an IsoHAT train.stage2 mapping')
+    overrides = cfg['train']['stage2']
+    required = {'epochs', 'samples_per_epoch', 'batch_size', 'learning_rate', 'patch_size'}
+    allowed = required | {'schedule_epochs', 'warmup_epochs', 'min_lr_ratio', 'loss',
+                          'gradient_checkpointing', 'refinement_chunk', 'accumulation_steps'}
+    if required - overrides.keys() or overrides.keys() - allowed:
+        raise ValueError(f'Invalid train.stage2 fields: missing={sorted(required-overrides.keys())}, '
+                         f'unknown={sorted(overrides.keys()-allowed)}')
+    for name in ('epochs', 'samples_per_epoch', 'batch_size', 'accumulation_steps'):
+        if name in overrides and (type(overrides[name]) is not int or overrides[name] < 1):
+            raise ValueError(f'train.stage2.{name} must be a positive integer')
+    if ('refinement_chunk' in overrides and overrides['refinement_chunk'] is not None
+            and (type(overrides['refinement_chunk']) is not int or overrides['refinement_chunk'] < 1)):
+        raise ValueError('train.stage2.refinement_chunk must be a positive integer or null')
+    if not math.isfinite(overrides['learning_rate']) or overrides['learning_rate'] <= 0:
+        raise ValueError('train.stage2.learning_rate must be positive and finite')
+    _check_patch(overrides['patch_size'], cfg['data']['scale'], 'train.stage2.patch_size')
+    settings = {k: v for k, v in cfg['train'].items() if k != 'stage2'}
+    settings.update(warmup_epochs=0, schedule_epochs=overrides['epochs'], val_first_epoch=False,
+                    val_first_epoch_compare_steps=False, val_every_epochs=1, val_final_epochs=0,
+                    require_full_plane=True)
+    model_keys = {'gradient_checkpointing', 'refinement_chunk'}
+    settings.update({k: v for k, v in overrides.items() if k not in model_keys | {'loss'}})
+    return {**cfg, 'train': settings, 'loss': {**cfg['loss'], **overrides.get('loss', {})},
+            'model': {**cfg['model'], **{k: overrides[k] for k in model_keys if k in overrides}}}
+
+
+def evaluation_config(cfg):
+    """Select a common evaluation tile without changing the inventory or checkpoint config."""
+    patch = cfg.get('evaluation', {}).get('patch_size')
+    if patch is None:
+        return cfg
+    _check_patch(patch, cfg['data']['scale'], 'evaluation.patch_size')
+    return {**cfg, 'data': {**cfg['data'], 'patch_size': patch}}
 
 
 def _optimizer(parameters, settings, device):
@@ -266,6 +314,7 @@ def validate(model, cases, cfg, context, directory, atlas=None, extractors=None,
     from .mri_v2_diagnostics import textured_region_ssim
     from .mri_v2_losses import local_moments
     predictor = inference_predictor(model,cfg,atlas,steps)
+    inference_cfg = evaluation_config(cfg)
     if cfg.get('tta_mode','none') != 'none':
         from .mri_transforms import ensemble_predictor
         predictor = ensemble_predictor(predictor,cfg['tta_mode'])
@@ -279,7 +328,7 @@ def validate(model, cases, cfg, context, directory, atlas=None, extractors=None,
         for case in cases[context.rank::context.world_size]:
             with tempfile.TemporaryDirectory(dir=scratch) as temp:
                 folder = Path(temp)/'case'
-                _, row = _infer_case(case,folder,model,None,cfg,context.device,
+                _, row = _infer_case(case,folder,model,None,inference_cfg,context.device,
                     cfg['train']['validation_seed'],steps or cfg['sampling']['steps'],1,
                     volume_predictor=predictor)
                 diagnostics = np.zeros(4, dtype=np.float64)
@@ -333,6 +382,10 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
     cfg = read_config(config)
     settings = cfg['train']
     isohat = is_isohat(cfg)
+    stages = [cfg]
+    if 'stage2' in settings:
+        stages.append(training_stage_config(cfg, 2))
+    evaluation_config(cfg)
     if evaluate and resume is None:
         raise ValueError('--evaluate requires --resume with a frozen checkpoint')
     for key, default, minimum in (
@@ -345,7 +398,6 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
     run_dir = project_path(cfg['run_dir'])
     run_dir.mkdir(parents=True,exist_ok=True)
     lock = None
-    stack = ExitStack()
     try:
         def acquire():
             nonlocal lock
@@ -402,159 +454,211 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
             model.load_state_dict(old['model'])
             if atlas is not None: atlas.load_state_dict(old['jetatlas_state'])
         paired, features = load_extractors(project_path(cfg['perceptual']['weights_dir']),context.device)
-        objective = V2Objective(model,cfg,atlas,paired if cfg['loss'].get('lpips',0) else None)
-        if len(train) % context.world_size:
-            raise ValueError('TRAIN patch budget must divide WORLD_SIZE')
-        sampler = EpochPatchSampler(train,context.world_size,context.rank,seed=settings['seed'])
-        workers, batch_size = settings.get('workers', 6), settings['batch_size']
-        loader = DataLoader(train,batch_size=batch_size,sampler=sampler,num_workers=workers,
-            pin_memory=True,persistent_workers=workers > 0,
-            generator=torch.Generator().manual_seed(settings['seed']+context.rank),
-            **({'prefetch_factor':4} if workers else {}))
-        epoch_batches = len(loader)
-        parameters = [p for p in objective.parameters() if p.requires_grad]
-        optimizer = _optimizer(parameters,settings,context.device)
-        accumulation = settings.get('accumulation_steps',1)
-        scheduler = warmup_cosine(optimizer,settings,math.ceil(epoch_batches/accumulation))
         ema = ModelEMA(model,settings.get('ema_decay',.999),warmup=settings.get('ema_warmup',False))
         start, best, history = 0, None, []
-        next_batch, progress = 0, None
         if old:
-            optimizer.load_state_dict(old['optimizer']);scheduler.load_state_dict(old['scheduler'])
             ema.model.load_state_dict(old['ema_model']);ema.updates=old['ema_updates']
             start,best,history = old['epoch'],old['best'],old['history']
             best = tuple(best) if best else None
-            next_batch = old.get('next_batch', 0)
+
+        stage_datasets = [train]
+        if len(stages) == 2:
+            full_planes = build_mri_split_dataset(stages[1], 'train', train.all_cases,
+                                                  return_base=False, fast_trusted=True)
+            if [case.id for case in full_planes.cases] != [case.id for case in train.cases]:
+                raise ValueError('Stage 2 full planes require the same usable TRAIN cases as Stage 1')
+            stage_datasets.append(full_planes)
+        stage_batches = []
+        for stage_cfg, dataset in zip(stages, stage_datasets, strict=True):
+            if len(dataset) % context.world_size:
+                raise ValueError('TRAIN patch budget must divide WORLD_SIZE in every stage')
+            stage_batches.append(math.ceil((len(dataset)//context.world_size)/stage_cfg['train']['batch_size']))
+        total_epochs = sum(stage['train']['epochs'] for stage in stages)
+        total_updates = sum(stage['train']['epochs']*math.ceil(batches/stage['train'].get('accumulation_steps',1))
+                            for stage,batches in zip(stages,stage_batches,strict=True))
+        checkpoint_stage = old.get('stage', 1) if old else 1
+        if old:
+            if type(checkpoint_stage) is not int or not 1 <= checkpoint_stage <= len(stages):
+                raise ValueError('Checkpoint has an invalid training stage')
+            offset = sum(stage['train']['epochs'] for stage in stages[:checkpoint_stage-1])
+            end = offset + stages[checkpoint_stage-1]['train']['epochs']
+            if not offset <= start <= end or start == end and old.get('next_batch',0):
+                raise ValueError('Checkpoint epoch and cursor do not agree with the saved stage')
             rank_progress = old.get('rank_progress')
+            if rank_progress:
+                _restore_rng(rank_progress[context.rank]['rng'],context.device)
+
+        def train_stage(stage, offset, stage_cfg, dataset, epoch_batches, stack):
+            nonlocal best
+            settings = stage_cfg['train']
+            continuing = old is not None and checkpoint_stage == stage
+            if stage == 2:
+                # Start full-plane optimization at the final Stage 1 EMA. Keep
+                # its statistics and router, but restart AdamW and the cosine.
+                if not continuing:
+                    model.load_state_dict(ema.model.state_dict())
+                model.set_gradient_checkpointing(stage_cfg['model'].get('gradient_checkpointing',
+                                                                         model.gradient_checkpointing))
+                model.refinement_chunk = stage_cfg['model'].get('refinement_chunk',model.refinement_chunk)
+                if cuda:
+                    torch.cuda.empty_cache()
+                    torch.cuda.reset_peak_memory_stats(context.device)
+            objective = V2Objective(model,stage_cfg,atlas,paired if stage_cfg['loss'].get('lpips',0) else None)
+            sampler = EpochPatchSampler(dataset,context.world_size,context.rank,seed=settings['seed'])
+            workers, batch_size = settings.get('workers',6), settings['batch_size']
+            loader = DataLoader(dataset,batch_size=batch_size,sampler=sampler,num_workers=workers,
+                pin_memory=True,persistent_workers=workers > 0,
+                generator=torch.Generator().manual_seed(settings['seed']+context.rank),
+                **({'prefetch_factor':4} if workers else {}))
+            parameters = [p for p in objective.parameters() if p.requires_grad]
+            optimizer = _optimizer(parameters,settings,context.device)
+            accumulation = settings.get('accumulation_steps',1)
+            scheduler = warmup_cosine(optimizer,settings,math.ceil(epoch_batches/accumulation))
+            next_batch = old.get('next_batch',0) if continuing else 0
+            progress = None
+            if continuing:
+                optimizer.load_state_dict(old['optimizer']);scheduler.load_state_dict(old['scheduler'])
+                rank_progress = old.get('rank_progress')
+                progress = rank_progress[context.rank] if rank_progress else None
             if not 0 <= next_batch <= epoch_batches or (next_batch != epoch_batches and next_batch % accumulation):
                 raise ValueError('Checkpoint batch cursor must land on an optimizer update boundary')
-            if rank_progress:
-                progress = rank_progress[context.rank]
             if next_batch and (progress is None or progress['batches'] != next_batch):
                 raise ValueError('Incomplete rank progress for a mid-epoch checkpoint')
-        _compile_backbone(model,settings,context,stack)
-        wrapped = DDP(objective,device_ids=[context.local_rank] if cuda else None,
-                      broadcast_buffers=False,gradient_as_bucket_view=True,
-                      find_unused_parameters=objective.has_unused_parameters) if context.is_distributed else objective
-        bf16 = settings.get('amp_dtype')=='bfloat16' and cuda
-        if progress is not None:
-            _restore_rng(progress['rng'],context.device)
+            _compile_backbone(model,settings,context,stack)
+            wrapped = DDP(objective,device_ids=[context.local_rank] if cuda else None,
+                          broadcast_buffers=False,gradient_as_bucket_view=True,
+                          find_unused_parameters=objective.has_unused_parameters) if context.is_distributed else objective
+            bf16 = settings.get('amp_dtype')=='bfloat16' and cuda
+            if context.is_main and len(stages) > 1:
+                print(json.dumps({'stage':stage,'training_patch_size':dataset.patch_size,
+                                  'batch_size':batch_size,'total_updates':total_updates}),flush=True)
 
-        def save_checkpoint(epoch, cursor, names, sums, batches, improved=False):
-            local = dict(names=names, sums=None if sums is None else sums.detach().cpu(),
-                         batches=batches, rng=_capture_rng(context.device))
-            all_ranks = [local]
-            if context.is_distributed:
-                all_ranks = [None] * context.world_size
-                torch.distributed.all_gather_object(all_ranks,local)
+            def save_checkpoint(epoch, cursor, names, sums, batches, improved=False):
+                local = dict(names=names, sums=None if sums is None else sums.detach().cpu(),
+                             batches=batches, rng=_capture_rng(context.device))
+                all_ranks = [local]
+                if context.is_distributed:
+                    all_ranks = [None] * context.world_size
+                    torch.distributed.all_gather_object(all_ranks,local)
 
-            def save():
-                checkpoint=dict(format_version=6,algorithm='frequency_split_conditional_bridge',config=cfg,
-                    epoch=epoch,next_batch=cursor,rank_progress=all_ranks,
-                    model=model.state_dict(),ema_model=ema.model.state_dict(),ema_updates=ema.updates,
-                    evaluation_weights='ema',jetatlas=bank['jetatlas'],
-                    jetatlas_state=None if atlas is None else atlas.state_dict(),band_statistics=bank['statistics'],
-                    optimizer=optimizer.state_dict(),scheduler=scheduler.state_dict(),best=best,history=history,
-                    data_identity=identity,manifest_sha256=digest,world_size=context.world_size)
-                if improved:
-                    atomic_save(checkpoint,run_dir/'best.pt')
-                atomic_save(checkpoint,run_dir/'last.pt')
-            context.main_call(save)
+                def save():
+                    checkpoint=dict(format_version=6,algorithm='frequency_split_conditional_bridge',config=cfg,
+                        epoch=epoch,next_batch=cursor,rank_progress=all_ranks,stage=stage,
+                        model=model.state_dict(),ema_model=ema.model.state_dict(),ema_updates=ema.updates,
+                        evaluation_weights='ema',jetatlas=bank['jetatlas'],
+                        jetatlas_state=None if atlas is None else atlas.state_dict(),band_statistics=bank['statistics'],
+                        optimizer=optimizer.state_dict(),scheduler=scheduler.state_dict(),best=best,history=history,
+                        data_identity=identity,manifest_sha256=digest,world_size=context.world_size)
+                    if improved:
+                        atomic_save(checkpoint,run_dir/'best.pt')
+                    atomic_save(checkpoint,run_dir/'last.pt')
+                context.main_call(save)
 
-        for epoch in range(start,settings['epochs']):
-            sampler.set_progress(epoch,next_batch,batch_size)
-            objective.train()
-            paired.eval()
-            optimizer.zero_grad(set_to_none=True)
-            names, sums, batches = [], None, 0
-            if next_batch:
-                names, sums, batches = progress['names'],progress['sums'].to(context.device),progress['batches']
-            report_start, report_batches = time.perf_counter(), 0
-            for index,batch in enumerate(loader,start=next_batch):
-                if isohat:
-                    objective.set_epoch(epoch + index/epoch_batches)
-                final = (index+1) % accumulation == 0 or index+1 == epoch_batches
-                sync = wrapped.no_sync() if context.is_distributed and not final else nullcontext()
-                with sync:
-                    with torch.autocast(context.device.type,dtype=torch.bfloat16,enabled=bf16):
-                        terms = wrapped(batch['lr'].to(context.device,non_blocking=True),
-                            batch['hr'].to(context.device,non_blocking=True),batch['id'])
-                        # Correct the final partial accumulation window as well.
-                        window = min(accumulation,epoch_batches-(index//accumulation)*accumulation)
-                        loss = terms['loss']/window
-                    if not torch.isfinite(loss):
-                        raise FloatingPointError('Nonfinite TRAIN loss')
-                    loss.backward()
-                if final:
-                    grad_norm = torch.nn.utils.clip_grad_norm_(parameters,settings['clip_grad_norm'],error_if_nonfinite=True)
-                    optimizer.step()
-                    scheduler.step()
-                    optimizer.zero_grad(set_to_none=True)
-                    ema.update(model)
-                measured = torch.stack([value.detach().reshape(()) for value in terms.values()]).double()
-                if sums is None:
-                    names, sums = list(terms), measured
-                else:
-                    sums.add_(measured)
-                batches += 1
-                report_batches += 1
-                if (index==next_batch or (index+1)%settings.get('report_every_updates',32)==0) and context.is_main:
-                    loss_value = float(terms['loss'].detach())
-                    report_end = time.perf_counter()
-                    sample = {'epoch':epoch+1,'batch':index+1,'update':ema.updates,
-                        'batches_per_epoch':epoch_batches,'total_epochs':settings['epochs'],
-                        'loss':loss_value,'seconds_per_batch':(report_end-report_start)/report_batches,
-                        'gpu_peak_gib':torch.cuda.max_memory_allocated(context.device)/2**30 if cuda else None,
-                        'gpu_peak_reserved_gib':torch.cuda.max_memory_reserved(context.device)/2**30 if cuda else None}
+            for epoch in range(max(start,offset),offset+settings['epochs']):
+                sampler.set_progress(epoch,next_batch,batch_size)
+                objective.train()
+                paired.eval()
+                optimizer.zero_grad(set_to_none=True)
+                names, sums, batches = [], None, 0
+                if next_batch:
+                    names, sums, batches = progress['names'],progress['sums'].to(context.device),progress['batches']
+                report_start, report_batches = time.perf_counter(), 0
+                for index,batch in enumerate(loader,start=next_batch):
+                    if isohat:
+                        objective.set_epoch(epoch + index/epoch_batches)
+                    final = (index+1) % accumulation == 0 or index+1 == epoch_batches
+                    sync = wrapped.no_sync() if context.is_distributed and not final else nullcontext()
+                    with sync:
+                        with torch.autocast(context.device.type,dtype=torch.bfloat16,enabled=bf16):
+                            terms = wrapped(batch['lr'].to(context.device,non_blocking=True),
+                                batch['hr'].to(context.device,non_blocking=True),batch['id'])
+                            # Correct the final partial accumulation window as well.
+                            window = min(accumulation,epoch_batches-(index//accumulation)*accumulation)
+                            loss = terms['loss']/window
+                        if not torch.isfinite(loss):
+                            raise FloatingPointError('Nonfinite TRAIN loss')
+                        loss.backward()
                     if final:
-                        sample['gradient_norm']=float(grad_norm.detach())
-                    if 'jet_potential' in terms:
-                        sample['jet_potential']=float(terms['jet_potential'].detach())
-                    if 'start_residual' in terms:
-                        sample['start_residual']=float(terms['start_residual'].detach())
-                        sample['start_residual_rms_ratio']=float(terms['start_residual_rms_ratio'].detach())
-                    print(json.dumps(sample),flush=True)
-                    report_start, report_batches = report_end, 0
-                interval = settings.get('save_every_updates',0)
-                if final and interval and ema.updates % interval == 0:
-                    save_checkpoint(epoch,index+1,names,sums,batches)
-            next_batch, progress = 0, None
-            metrics, records, eligible, improved = {}, None, None, False
-            one_step, one_step_records = None, None
-            if _should_validate(epoch,settings):
-                metrics, records = validate(ema.model,val.all_cases,cfg,context,run_dir,atlas,(paired,features))
-                if epoch == 0 and settings.get('val_first_epoch_compare_steps',False):
-                    one_step,one_step_records = validate(ema.model,val.all_cases,cfg,context,run_dir,
-                                                        atlas,(paired,features),steps=1)
-                eligible, score = soft_pareto(metrics,settings['baseline_psnr'],settings.get('psnr_tolerance',.5))
-                if isohat:
-                    # A completed run always has a VAL-selected checkpoint.
-                    # Eligible candidates take priority over the fallback.
-                    score = (eligible,*score)
-                improved = (isohat or eligible) and (best is None or score>best)
-                if improved:
-                    best = score
-            reduced = context.sum([*sums.tolist(),batches])
-            row = dict(epoch=epoch+1,**metrics,train={k:v/reduced[-1] for k,v in zip(names,reduced)},
-                       selection_eligible=eligible,learning_rate=optimizer.param_groups[0]['lr'])
-            if one_step is not None:
-                row.update(val_one_step={key:one_step[key] for key in ('psnr','ssim')},
-                           val_two_minus_one={key:metrics[key]-one_step[key] for key in ('psnr','ssim')})
-            history.append(row)
-            save_checkpoint(epoch+1,0,[],None,0,improved)
-
-            def save_history():
-                atomic_save({'history':history,'selection':'SSIM soft Pareto; VAL only'},run_dir/'history.json',json_file=True)
-                if records is not None:
-                    atomic_save({'metrics':metrics,'cases':records},run_dir/f'val_epoch_{epoch+1:04}.json',json_file=True)
+                        grad_norm = torch.nn.utils.clip_grad_norm_(parameters,settings['clip_grad_norm'],error_if_nonfinite=True)
+                        optimizer.step()
+                        scheduler.step()
+                        optimizer.zero_grad(set_to_none=True)
+                        ema.update(model)
+                    measured = torch.stack([value.detach().reshape(()) for value in terms.values()]).double()
+                    if sums is None:
+                        names, sums = list(terms), measured
+                    else:
+                        sums.add_(measured)
+                    batches += 1
+                    report_batches += 1
+                    if (index==next_batch or (index+1)%settings.get('report_every_updates',32)==0) and context.is_main:
+                        loss_value = float(terms['loss'].detach())
+                        report_end = time.perf_counter()
+                        sample = {'epoch':epoch+1,'batch':index+1,'update':ema.updates,
+                            'batches_per_epoch':epoch_batches,'total_epochs':total_epochs,
+                            'stage':stage,'stage_epoch':epoch-offset+1,'total_updates':total_updates,
+                            'loss':loss_value,'seconds_per_batch':(report_end-report_start)/report_batches,
+                            'gpu_peak_gib':torch.cuda.max_memory_allocated(context.device)/2**30 if cuda else None,
+                            'gpu_peak_reserved_gib':torch.cuda.max_memory_reserved(context.device)/2**30 if cuda else None}
+                        if final:
+                            sample['gradient_norm']=float(grad_norm.detach())
+                        if 'jet_potential' in terms:
+                            sample['jet_potential']=float(terms['jet_potential'].detach())
+                        if 'start_residual' in terms:
+                            sample['start_residual']=float(terms['start_residual'].detach())
+                            sample['start_residual_rms_ratio']=float(terms['start_residual_rms_ratio'].detach())
+                        print(json.dumps(sample),flush=True)
+                        report_start, report_batches = report_end, 0
+                    interval = settings.get('save_every_updates',0)
+                    if final and interval and ema.updates % interval == 0:
+                        save_checkpoint(epoch,index+1,names,sums,batches)
+                next_batch, progress = 0, None
+                metrics, records, eligible, improved = {}, None, None, False
+                one_step, one_step_records = None, None
+                if _should_validate(epoch-offset,settings):
+                    metrics, records = validate(ema.model,val.all_cases,cfg,context,run_dir,atlas,(paired,features))
+                    if epoch == 0 and settings.get('val_first_epoch_compare_steps',False):
+                        one_step,one_step_records = validate(ema.model,val.all_cases,cfg,context,run_dir,
+                                                            atlas,(paired,features),steps=1)
+                    eligible, score = soft_pareto(metrics,settings['baseline_psnr'],settings.get('psnr_tolerance',.5))
+                    if isohat:
+                        # A completed run always has a VAL-selected checkpoint.
+                        # Eligible candidates take priority over the fallback.
+                        score = (eligible,*score)
+                    improved = (isohat or eligible) and (best is None or score>best)
+                    if improved:
+                        best = score
+                reduced = context.sum([*sums.tolist(),batches])
+                row = dict(epoch=epoch+1,stage=stage,stage_epoch=epoch-offset+1,**metrics,train={k:v/reduced[-1] for k,v in zip(names,reduced)},
+                           selection_eligible=eligible,learning_rate=optimizer.param_groups[0]['lr'])
                 if one_step is not None:
-                    atomic_save({'metrics':one_step,'cases':one_step_records},
-                                run_dir/f'val_epoch_{epoch+1:04}_one_step.json',json_file=True)
-                print(json.dumps(row),flush=True)
-            context.main_call(save_history)
+                    row.update(val_one_step={key:one_step[key] for key in ('psnr','ssim')},
+                               val_two_minus_one={key:metrics[key]-one_step[key] for key in ('psnr','ssim')})
+                history.append(row)
+
+                def save_history():
+                    atomic_save({'history':history,'selection':'SSIM soft Pareto; VAL only'},run_dir/'history.json',json_file=True)
+                    if records is not None:
+                        atomic_save({'metrics':metrics,'cases':records},run_dir/f'val_epoch_{epoch+1:04}.json',json_file=True)
+                    if one_step is not None:
+                        atomic_save({'metrics':one_step,'cases':one_step_records},
+                                    run_dir/f'val_epoch_{epoch+1:04}_one_step.json',json_file=True)
+                    print(json.dumps(row),flush=True)
+                # Publish the epoch's VAL records before advancing the durable
+                # cursor. Resuming at the boundary can then skip the old stage
+                # without skipping its metrics or per-case output.
+                context.main_call(save_history)
+                save_checkpoint(epoch+1,0,[],None,0,improved)
+
+        offset = 0
+        for stage, (stage_cfg,dataset,epoch_batches) in enumerate(zip(stages,stage_datasets,stage_batches,strict=True),1):
+            end = offset + stage_cfg['train']['epochs']
+            if start < end:
+                with ExitStack() as stack:
+                    train_stage(stage,offset,stage_cfg,dataset,epoch_batches,stack)
+            offset = end
         return history[-1]
     finally:
-        stack.close()
         if lock:lock.close()
         context.cleanup()
 

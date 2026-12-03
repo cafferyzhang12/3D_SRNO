@@ -15,6 +15,10 @@ source scripts/mri_v3_cluster.sh
 mri_v3_environment
 checkpoint="$MRI_V3_RUN_DIR/best.pt"
 [[ -s "$checkpoint" ]]
+tta_mode=x4
+if jq -e '.stages | length == 2' "$MRI_V3_SCRATCH/selected.json" >/dev/null; then
+    tta_mode=x8
+fi
 gsbm_torchrun -m vemgsbm.mri_v2_compare --checkpoint "$checkpoint" --device cuda \
     --case-inventory "$MRI_V3_SCRATCH/trainval_inventory.json.gz" \
-    --output "$MRI_V3_RUN_DIR/multimode_val" --tta-mode x4 --step-ablation
+    --output "$MRI_V3_RUN_DIR/multimode_val" --tta-mode "$tta_mode" --step-ablation

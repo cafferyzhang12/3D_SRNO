@@ -21,6 +21,10 @@ import yaml
 GIB = 2**30
 PEAK_LIMIT = 68 * GIB
 CANDIDATES = ((32, 3), (48, 4), (28, 2), (32, 4))
+PROGRESSIVE_CANDIDATES = (
+    ((48, 2), (48, 1), (32, 1), (32, 2)),
+    ((12, 2), (8, 2), (8, 1), (4, 2)),
+)
 STAGES = ('dataloader_h2d', 'lr_encoder', 'bridge_head', 'pixel_refinement',
           'reconstruction_loss', 'jetatlas_regularizer', 'backward', 'optimizer_and_ema_step')
 
@@ -38,6 +42,13 @@ def prepare_config(config, inventory, scratch, run_dir, weights, geometry):
     if data['scale'] != 4 or data.get('debug_case_limit') is not None:
         raise ValueError('Expected the full paired XY4 cohort')
     data['memmap_dir'] = str(Path(data['memmap_dir']).resolve(strict=True))
+    expected_manifest = cfg['train'].get('memmap_manifest_sha256')
+    if expected_manifest is not None:
+        manifest = json.loads((Path(data['memmap_dir'])/'manifest.json').read_text(encoding='utf-8'))
+        if manifest.get('manifest_sha256') != expected_manifest:
+            raise ValueError('TRAIN memmap manifest does not match the expected SHA-256')
+        print(json.dumps({'memmap_manifest_sha256': expected_manifest, 'pairs': manifest['pair_count'],
+                          'bytes': sum(manifest['sizes'].values())}), flush=True)
     for split in ('train', 'val'):
         if not all(Path(path).is_absolute() and Path(path).is_dir() for path in data[split].values()):
             raise ValueError(f'The inventory must identify accessible absolute {split} roots')
@@ -106,6 +117,23 @@ def validation_pair(model, cases, cfg, context, scratch):
                 two_minus_one={key: metrics['2'][key]-metrics['1'][key] for key in ('psnr','ssim')})
 
 
+def compare_shrinkage(model,atlas,cfg,lr):
+    from vemgsbm.mri_v2 import inference_predictor
+
+    reference = inference_predictor(model,cfg,atlas,steps=2)(lr,None).float()
+    legacy = {**cfg,'online_atlas':True,'sampling':{**cfg['sampling'],
+              'eb_tau':.1,'eb_noise_variance':.001,'max_geometry_update':.05}}
+    calibrated = {**cfg,'online_atlas':True}
+    values = {}
+    for label,settings in (('default',legacy),('preset',calibrated)):
+        online = inference_predictor(model,settings,atlas,steps=2)(lr,None).float()
+        change = online-reference
+        values[label] = {'image_rms':float(change.square().mean().sqrt()),'image_max_abs':float(change.abs().max())}
+        if not all(math.isfinite(value) for value in values[label].values()):
+            raise FloatingPointError('Nonfinite online Atlas shrinkage')
+    return values
+
+
 def rank_trial(args):
     import torch
     from torch.nn.parallel import DistributedDataParallel
@@ -116,7 +144,7 @@ def rank_trial(args):
     from vemgsbm.mri_perceptual import load_extractors
     from vemgsbm.mri_v2 import V2Objective, make_model
     from vemgsbm.mri_v2_train import (EpochPatchSampler, _compile_backbone, _cuda_convolution_layout,
-                                    _optimizer, geometry_contract)
+                                    _optimizer, geometry_contract, training_stage_config, validate)
     from vemgsbm.runtime import atomic_save, load_checkpoint, read_config, setup
     from vemgsbm.training_state import ModelEMA
 
@@ -124,13 +152,14 @@ def rank_trial(args):
     try:
         if context.world_size != (4 if args.compiled else 1) or 'A800' not in torch.cuda.get_device_name(context.device):
             raise ValueError('A800 rank allocation does not match the preflight mode')
-        cfg = read_config(args.config)
+        root_config = read_config(args.config)
+        cfg = training_stage_config(root_config,args.stage) if 'stage2' in root_config['train'] else root_config
         settings = cfg['train']
         batch_size = settings['batch_size']
         setup(settings['seed'], str(context.device), settings['threads'] if args.compiled else 1)
         train, val, digest, _ = training_data(cfg, args.inventory, return_base=False, fast_trusted=True)
         bank = load_checkpoint(settings['geometry_cache'])
-        if bank['contract'] != geometry_contract(cfg,digest):
+        if bank['contract'] != geometry_contract(root_config,digest):
             raise ValueError('Preflight requires the matching fitted TRAIN geometry')
         model = make_model(cfg).to(context.device).train()
         _cuda_convolution_layout(model)
@@ -155,6 +184,7 @@ def rank_trial(args):
         warmup = 3 if args.compiled else 2
         records, losses, gradients = [], [], []
         counters = None
+        shrinkage_input = None
         with ExitStack() as stack:
             if args.compiled:
                 _compile_backbone(model, settings, context, stack)
@@ -180,7 +210,7 @@ def rank_trial(args):
             for index in range(steps + bool(tail_batch)):
                 # The first update checks DDP at zero curriculum weight. Later
                 # measurements use the fully active training graph and peak LR.
-                objective.set_epoch(5. if index else 0.)
+                objective.set_epoch(5. if index or args.stage==2 else 0.)
                 if index == warmup:
                     torch.cuda.reset_peak_memory_stats(context.device)
                 if index == steps:
@@ -226,6 +256,8 @@ def rank_trial(args):
                                           **losses[-1])), flush=True)
                 if index == steps and len(lr) != tail_batch:
                     raise RuntimeError('Preflight did not exercise the expected short last batch')
+                if args.compiled and args.stage==2 and index==steps-1:
+                    shrinkage_input = lr[:1].clone()
                 del lr, hr, batch, terms
         peaks = dict(peak_allocated=torch.cuda.max_memory_allocated(), peak_reserved=torch.cuda.max_memory_reserved())
         graph_count = counters['stats']['unique_graphs'] if counters is not None else 0
@@ -235,18 +267,29 @@ def rank_trial(args):
         local = dict(rank=context.rank, **peaks, timings=stages,
                      wall_ms=statistics.mean(row['wall_ms'] for row in records),
                      gradients=gradients, losses=losses, compiled_graphs=graph_count)
+        if shrinkage_input is not None:
+            with torch.no_grad():
+                local['shrinkage']=compare_shrinkage(ema.model,atlas,cfg,shrinkage_input)
         ranks = [local]
         if context.is_distributed:
             ranks = [None]*context.world_size
             torch.distributed.all_gather_object(ranks,local)
-        paired = validation_pair(ema.model, val.all_cases, cfg, context, os.environ['GSBM_SCRATCH_DIR']) if args.quality else None
+        scratch = os.environ['GSBM_SCRATCH_DIR']
+        paired = validation_pair(ema.model, val.all_cases, cfg, context, scratch) if args.quality else None
+        smoke = None
+        if args.measure_val:
+            start = time.perf_counter()
+            metrics, _ = validate(ema.model,val.all_cases,cfg,context,scratch,atlas,extractors)
+            smoke = {**metrics,'seconds':time.perf_counter()-start}
         wall_ms = max(row['wall_ms'] for row in ranks)
         result = dict(batch_size=batch_size, checkpointing=cfg['model']['gradient_checkpointing'], ranks=ranks,
                       peak_allocated=max(row['peak_allocated'] for row in ranks),
                       peak_reserved=max(row['peak_reserved'] for row in ranks),
                       wall_ms=wall_ms, patches_per_second=1000*batch_size*context.world_size/wall_ms,
                       tail_batch=tail_batch,
-                      validation=paired, stage_mean_ms={key:statistics.mean(row['timings'][key] for row in ranks)
+                      validation=paired, validation_smoke=smoke, stage=args.stage,
+                      patch_size=settings.get('patch_size',cfg['data']['patch_size']),
+                      stage_mean_ms={key:statistics.mean(row['timings'][key] for row in ranks)
                                                         for key in STAGES})
         context.main_call(lambda: atomic_save(result, args.output, json_file=True))
         del extractors
@@ -262,10 +305,13 @@ def preflight(args):
     if len(devices) != 4 or not all(devices):
         raise RuntimeError('Expected four Slurm CUDA devices')
 
-    def trial(batch, checkpoint, tag, device=None, quality=False):
+    def trial(batch, checkpoint, tag, device=None, quality=False, stage=1, measure_val=False):
         candidate = copy.deepcopy(cfg)
-        candidate['train'].update(batch_size=batch, accumulation_steps=1)
-        candidate['model']['gradient_checkpointing'] = checkpoint
+        if stage==2:
+            candidate['train']['stage2'].update(batch_size=batch,gradient_checkpointing=checkpoint)
+        else:
+            candidate['train'].update(batch_size=batch, accumulation_steps=1)
+            candidate['model']['gradient_checkpointing'] = checkpoint
         config, output, log = (scratch/f'{tag}.{extension}' for extension in ('yaml','json','log'))
         config.write_text(yaml.safe_dump(candidate,sort_keys=False),encoding='utf-8')
         command = [sys.executable]
@@ -275,11 +321,14 @@ def preflight(args):
         else:
             env['CUDA_VISIBLE_DEVICES'] = device
         command.extend((str(Path(__file__).resolve()),'--worker','--config',str(config),
-                        '--inventory',str(scratch/'trainval_inventory.json.gz'),'--output',str(output)))
+                        '--inventory',str(scratch/'trainval_inventory.json.gz'),'--output',str(output),
+                        '--stage',str(stage)))
         if device is None:
             command.append('--compiled')
         if quality:
             command.append('--quality')
+        if measure_val:
+            command.append('--measure-val')
         print(json.dumps(dict(trial=tag,batch_size=batch,checkpointing=checkpoint)),flush=True)
         with log.open('w',encoding='utf-8') as stream:
             process = subprocess.run(command,env=env,stdout=stream,stderr=subprocess.STDOUT,check=False)
@@ -294,6 +343,10 @@ def preflight(args):
         row = json.loads(output.read_text(encoding='utf-8'))
         print(json.dumps({key:value for key,value in dict(trial=tag,**row).items() if key!='ranks'}),flush=True)
         return candidate,row
+
+    if 'stage2' in cfg['train']:
+        progressive_preflight(cfg,scratch,devices,trial)
+        return
 
     with ThreadPoolExecutor(max_workers=4) as executor:
         trials = [executor.submit(trial,batch,mode,f'eager_{index}',devices[index])
@@ -329,14 +382,71 @@ def preflight(args):
     (scratch/'selected.json').write_text(json.dumps(profile,indent=2),encoding='utf-8')
 
 
+def progressive_preflight(cfg,scratch,devices,trial):
+    selected = copy.deepcopy(cfg)
+    stage_reports = []
+    val_seconds = None
+    for stage,candidates in enumerate(PROGRESSIVE_CANDIDATES,1):
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            screens = [executor.submit(trial,batch,mode,f's{stage}_eager_{i}',devices[i],stage=stage)
+                       for i,(batch,mode) in enumerate(candidates)]
+            eager = [row for f in screens if (row:=f.result()) is not None]
+        # Some shapes only fit after compilation drops eager activations.
+        # Probe the preferred large batches before the conservative fallbacks.
+        compiled = []
+        for i,(batch,mode) in enumerate(candidates):
+            result = trial(batch,mode,f's{stage}_ddp_{i}',stage=stage,measure_val=(val_seconds is None))
+            if result is None:
+                continue
+            _,row = result
+            if row['validation_smoke'] is not None:
+                val_seconds = row['validation_smoke']['seconds']
+            if row['peak_reserved'] <= PEAK_LIMIT:
+                compiled.append(row)
+                if len(compiled)==2:
+                    break
+        if not compiled:
+            raise RuntimeError(f'No compiled four-rank candidate completed stage {stage} under 68 GiB')
+        maximum = max(row['patches_per_second'] for row in compiled)
+        in_target = [row for row in compiled if row['peak_reserved'] >= 60*GIB
+                     and row['patches_per_second'] >= .98*maximum]
+        chosen = max(in_target or compiled,key=lambda row:row['patches_per_second'])
+        if stage==1:
+            plan = selected['train']
+            selected['model']['gradient_checkpointing'] = chosen['checkpointing']
+            plan['batch_size'] = chosen['batch_size']
+        else:
+            plan = selected['train']['stage2']
+            plan.update(batch_size=chosen['batch_size'],gradient_checkpointing=chosen['checkpointing'])
+        steps = math.ceil(plan['samples_per_epoch']/(4*chosen['batch_size'])) * plan['epochs']
+        stage_reports.append({**chosen,'training_steps':steps,'training_seconds':steps*chosen['wall_ms']/1000,
+                              'eager_survivors':len(eager),
+                              'candidates':[{k:row[k] for k in ('batch_size','checkpointing','wall_ms',
+                                  'patches_per_second','peak_allocated','peak_reserved')} for row in compiled]})
+        print(json.dumps({'selected_stage':stage,'batch_size':chosen['batch_size'],
+                          'checkpointing':chosen['checkpointing'],'step_ms':chosen['wall_ms']}),flush=True)
+    val_count = sum(epoch==1 and selected['train'].get('val_first_epoch',False)
+                    or epoch % selected['train']['val_every_epochs']==0
+                    or epoch==selected['train']['epochs'] for epoch in range(1,selected['train']['epochs']+1))
+    val_count += selected['train']['stage2']['epochs'] + bool(selected['train'].get('val_first_epoch_compare_steps'))
+    serialized = yaml.safe_dump(selected,sort_keys=False).encode('utf-8')
+    profile = dict(gate_job_id=os.environ['SLURM_JOB_ID'],formal_sha256=hashlib.sha256(serialized).hexdigest(),
+                   stages=stage_reports,validation_seconds=val_seconds,validation_count=val_count,
+                   projected_hours=(sum(stage['training_seconds'] for stage in stage_reports)+
+                                    val_count*val_seconds)/3600)
+    (scratch/'formal.yaml').write_bytes(serialized)
+    (scratch/'selected.json').write_text(json.dumps(profile,indent=2),encoding='utf-8')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config',type=Path,required=True)
     parser.add_argument('--inventory',type=Path,required=True)
     for path in ('scratch','run-dir','weights','geometry','output'):
         parser.add_argument('--'+path,type=Path)
-    for flag in ('worker','compiled','quality'):
+    for flag in ('worker','compiled','quality','measure-val'):
         parser.add_argument('--'+flag,action='store_true')
+    parser.add_argument('--stage',type=int,choices=(1,2),default=1)
     args = parser.parse_args()
     if not os.environ.get('SLURM_JOB_ID'):
         parser.error('Use sbatch to allocate A800 GPUs')

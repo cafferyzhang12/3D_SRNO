@@ -55,3 +55,21 @@ def test_tta_none_preserves_original_and_invalid_modes_fail():
     assert ensemble_predictor(predictor) is predictor
     with pytest.raises(ValueError, match="MRI TTA mode"):
         ensemble_predictor(predictor, "x16")
+
+
+def test_d4_pairwise_reduction_is_exact_under_float32_cancellation():
+    volume = torch.tensor([[1.e10, 3., 1., -1.e10], [0., 1.5, 2., .25],
+                           [-1.e10, 5., .75, 1.e10]])[None,None,None]
+
+    def predictor(lr, generator):
+        output = lr.repeat_interleave(4,-2).repeat_interleave(4,-1)
+        # Spatially biased deterministic predictor and a broad dynamic range
+        # expose summation-order differences across D4 permutations.
+        return output*.0001 + lr[..., :1, :1] + torch.arange(output.shape[-1])*.01
+
+    predict = ensemble_predictor(predictor,'x8')
+    prediction = predict(volume,None)
+    for rotations,flip in product(range(4),(False,True)):
+        view = transform_volume(volume,rotations,flip_x=flip)
+        expected = transform_volume(prediction,rotations,flip_x=flip)
+        assert torch.equal(predict(view,None),expected)

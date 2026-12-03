@@ -6,7 +6,7 @@ import torch
 TTA_MODES = ("none", "x4", "x8")
 _VIEWS = {
     "x4": tuple((0, x, y) for x in (False, True) for y in (False, True)),
-    "x8": tuple((k, x, False) for k in range(4) for x in (False, True)),
+    "x8": tuple((k, x, False) for x in (False, True) for k in (0, 2, 1, 3)),
 }
 
 
@@ -32,17 +32,28 @@ def ensemble_predictor(predictor, mode="none"):
 
     @torch.no_grad()
     def predict(volume, generator):
-        total = None
-        for k, flip_x, flip_y in views:
+        def run_view(k, flip_x, flip_y):
             transformed = transform_volume(volume, k, flip_x=flip_x, flip_y=flip_y)
+            if mode == "x8":
+                transformed = transformed.contiguous()
             prediction = predictor(transformed, generator)
             restored = transform_volume(prediction, k, flip_x=flip_x, flip_y=flip_y, inverse=True)
             if restored.dtype in (torch.float16, torch.bfloat16):
                 restored = restored.float()
-            if total is None:
-                total = restored.clone()
-            else:
-                total.add_(restored)
-        return total.div_(len(views))
+            return restored
+
+        results = (run_view(*view) for view in views)
+        if mode == "x8":
+            # Opposite rotations pair within each reflection class. D4
+            # permutations exchange only siblings in this addition tree,
+            # preserving floating-point equivariance for deterministic predictors.
+            def rotational_sum():
+                return (next(results) + next(results)) + (next(results) + next(results))
+
+            return (rotational_sum() + rotational_sum()).div_(8)
+        total = next(results).clone()
+        for result in results:
+            total.add_(result)
+        return total.div_(4)
 
     return predict

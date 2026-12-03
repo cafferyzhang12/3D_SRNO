@@ -238,6 +238,21 @@ def test_regularizer_online_is_hr_free_preserves_ll_and_roundtrips(regularizer):
     with pytest.raises(ValueError):model.inference_refine(coeff[:1],None)
 
 
+def test_online_eb_preset_and_runtime_cap_change_correction_without_refitting(regularizer):
+    model,coeff,_,_ = regularizer
+    value = coeff[:1]
+    lr = torch.zeros(1,1,1,8,8)
+    original_settings = dict(model.settings)
+    with torch.no_grad():
+        baseline = model.inference_refine(value,lr)
+        stronger = model.inference_refine(value,lr,tau_eb=.3,noise_variance=.01,max_geometry_update=.05)
+        capped = model.inference_refine(value,lr,tau_eb=.3,noise_variance=.01,max_geometry_update=.0001)
+    assert (stronger-value).norm() > (baseline-value).norm() > 0
+    assert 0 < (capped-value).norm() < (stronger-value).norm()
+    assert torch.equal(stronger[:,:1],value[:,:1])
+    assert model.settings == original_settings
+
+
 def test_jet_geometry_is_orthogonally_equivariant():
     atlas=parabola()
     rotation=torch.linalg.qr(torch.randn(3,3,dtype=torch.float64)).Q

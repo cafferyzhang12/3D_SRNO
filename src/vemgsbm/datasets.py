@@ -32,12 +32,33 @@ def index_mri_data(data):
     return cases
 
 
+def build_mri_split_dataset(cfg, split, cases, *, return_base=True, fast_trusted=False):
+    """Construct a dataset from an already verified inventory of cases."""
+    from .mri_data import PairedMRIPatchDataset
+
+    settings, data = cfg['train'], cfg['data']
+    is_train = split == 'train'
+    roots = data[split]
+    cache_dir = data.get('memmap_dir') if is_train else None
+    patch_size = settings.get('patch_size', data['patch_size']) if is_train else data['patch_size']
+    dataset = PairedMRIPatchDataset(
+        project_path(roots['root_lq']), project_path(roots['root_hq']), split,
+        scale=data['scale'], patch_size=tuple(patch_size),
+        samples_per_volume=settings['train_samples' if is_train else 'val_samples'],
+        samples_per_epoch=settings.get('samples_per_epoch' if is_train else 'val_samples_per_epoch'),
+        seed=settings['seed'], cases=cases, return_base=return_base, fast_trusted=fast_trusted and is_train,
+        augment=data.get('augment', False), memmap_dir=project_path(cache_dir) if cache_dir else None,
+        require_full_plane=is_train and settings.get('require_full_plane', False))
+    print(json.dumps({'split': split, 'epoch_patches': len(dataset), 'patch_size': patch_size,
+                      'storage': 'uint8_memmap' if cache_dir else 'png',
+                      'skipped_cases': dataset.skipped_cases}), flush=True)
+    return dataset
+
+
 def training_data(cfg, case_inventory=None, *, return_base=True, fast_trusted=False):
     """Build datasets and a checkpoint identity from the selected data contract."""
     seed, data = cfg["train"]["seed"], cfg["data"]
     if data.get("kind", "volume_npy") == "paired_mri_png":
-        from .mri_data import PairedMRIPatchDataset
-
         if case_inventory is None:
             cases = index_mri_data(data)
             identity = [{"split": split, "id": case.id, "fingerprint": case.fingerprint}
@@ -46,22 +67,8 @@ def training_data(cfg, case_inventory=None, *, return_base=True, fast_trusted=Fa
             from .mri_inventory import load_inventory
             cases, identity = load_inventory(case_inventory, data, ("train", "val"))
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-        datasets = []
-        for split, budget_key in (("train", "samples_per_epoch"), ("val", "val_samples_per_epoch")):
-            roots = data[split]
-            cache_dir = data.get("memmap_dir") if split == "train" else None
-            dataset = PairedMRIPatchDataset(
-                project_path(roots["root_lq"]), project_path(roots["root_hq"]), split,
-                scale=data["scale"], patch_size=tuple(data["patch_size"]),
-                samples_per_volume=cfg["train"]["train_samples" if split == "train" else "val_samples"],
-                samples_per_epoch=cfg["train"].get(budget_key), seed=seed, cases=cases[split],
-                return_base=return_base, fast_trusted=fast_trusted and split == "train",
-                augment=data.get("augment", False),
-                memmap_dir=project_path(cache_dir) if cache_dir else None)
-            print(json.dumps({"split": split, "epoch_patches": len(dataset),
-                              "storage": "uint8_memmap" if cache_dir else "png",
-                              "skipped_cases": dataset.skipped_cases}), flush=True)
-            datasets.append(dataset)
+        datasets = [build_mri_split_dataset(cfg, split, cases[split], return_base=return_base,
+                                            fast_trusted=fast_trusted) for split in ('train', 'val')]
         return datasets[0], datasets[1], digest, identity
     if case_inventory is not None:
         raise ValueError("A prepared case inventory requires paired MRI")

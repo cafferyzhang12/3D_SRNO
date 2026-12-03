@@ -337,8 +337,16 @@ def jet_potential(state, query, surface_weight=1., support_weight=.01, support_t
             support_weight*F.softplus(query['support_distance']/support_temperature).square()).mean()
 
 
+def validate_eb_settings(tau, noise_variance, maximum):
+    if (type(tau) not in (int,float) or not 0 <= tau <= 1 or type(noise_variance) not in (int,float)
+            or not math.isfinite(noise_variance) or noise_variance < 0):
+        raise ValueError('EB tau in [0,1] and nonnegative variance required')
+    if type(maximum) not in (int,float) or not math.isfinite(maximum) or maximum <= 0:
+        raise ValueError('Maximum geometry update must be finite and positive')
+
+
 def empirical_bayes_refine(x, query, noise_variance, tau=.1):
-    if not 0 <= tau <= 1 or noise_variance < 0:
+    if not 0 <= tau <= 1 or not math.isfinite(noise_variance) or noise_variance < 0:
         raise ValueError('EB tau in [0,1] and nonnegative variance required')
     residual = x-query['projection']
     u = query['tangent']
@@ -615,7 +623,8 @@ class JetAtlasRegularizer(nn.Module):
         values['jet_potential'] = (weights*cost).sum(-1).mean()
         return values
 
-    def _online_delta(self,coefficients,lr_features,*,tau_eb=None,noise_variance=.001,curvature=False,stride=1):
+    def _online_delta(self,coefficients,lr_features,*,tau_eb=None,noise_variance=.001,curvature=False,
+                      stride=1,max_geometry_update=None):
         rows=hf_patches(coefficients,stride=stride)
         b,_,z,h,w=coefficients.shape
         if lr_features.ndim != 5 or len(lr_features) != b:
@@ -623,7 +632,8 @@ class JetAtlasRegularizer(nn.Module):
         lr=lr_router_rows(lr_features,self.lr_dim,grid_shape=(z,h,w),stride=stride)
         delta=torch.zeros_like(rows)
         chunk=int(self.settings.get('query_chunk',4096))
-        maximum=float(self.settings.get('max_geometry_update',.05))
+        maximum=float(self.settings.get('max_geometry_update',.05) if max_geometry_update is None
+                      else max_geometry_update)
         # All deployed routers were distilled against charts excluding the teacher case.
         for pca,atlas,router in zip(self.pcas,self.atlases,self.routers):
             parts=[]
@@ -650,12 +660,15 @@ class JetAtlasRegularizer(nn.Module):
         field=F.interpolate(centres,size=(z,h,w),mode='trilinear',align_corners=False)
         return torch.cat((field.new_zeros(b,1,z,h,w),field),1)
 
-    def inference_refine(self,coefficients,lr_features,tau_eb=.1,noise_variance=.001):
-        """Normal-only James--Stein shrinkage. No HR or case ID is accepted."""
+    def inference_refine(self,coefficients,lr_features,tau_eb=.1,noise_variance=.001,*,max_geometry_update=None):
+        """Normal-only James--Stein shrinkage with a per-patch update bound in PCA coordinates."""
         if lr_features is None:
             raise ValueError('LR features are required for leak-free online chart routing')
+        maximum = self.settings.get('max_geometry_update',.05) if max_geometry_update is None else max_geometry_update
+        validate_eb_settings(tau_eb,noise_variance,maximum)
         with torch.autocast(device_type=coefficients.device.type, enabled=False):
-            return coefficients+self._online_delta(coefficients.float(),lr_features.float(),tau_eb=tau_eb,noise_variance=noise_variance)
+            return coefficients+self._online_delta(coefficients.float(),lr_features.float(),tau_eb=tau_eb,
+                noise_variance=noise_variance,max_geometry_update=maximum)
 
     def curvature_drift(self,coefficients,lr_features):
         """H in coefficient units; sampler supplies .5*sigma(t)^2 multiplier."""

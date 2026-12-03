@@ -35,6 +35,11 @@ def validate_config(cfg):
         raise ValueError('Expected ODE or SDE')
     if type(sampling['steps']) is not int or sampling['steps'] < 1 or not 0 <= sampling.get('temperature', 0.) <= .3:
         raise ValueError('Invalid inference steps or SDE temperature')
+    if sampling.keys() & {'eb_tau','eb_noise_variance','max_geometry_update'}:
+        from .jetatlas import validate_eb_settings
+
+        validate_eb_settings(sampling.get('eb_tau',.1),sampling.get('eb_noise_variance',.001),
+                             sampling.get('max_geometry_update',.05))
     for key in ('bridge_weight', 'noise_weight', 'rollout_weight'):
         weight = train.get(key, 0.)
         if not math.isfinite(weight) or weight < 0:
@@ -92,6 +97,8 @@ def make_model(cfg):
         base_interpolation=cfg.get('base_interpolation','bicubic'))
     result.online_geometry_start = sampling.get('online_geometry_start', 1.)
     result.eb_tau = sampling.get('eb_tau', .1)
+    result.eb_noise_variance = sampling.get('eb_noise_variance')
+    result.max_geometry_update = sampling.get('max_geometry_update')
     return result
 
 
@@ -322,7 +329,11 @@ class V2Objective(nn.Module):
 
 
 def inference_predictor(model, cfg, atlas=None, steps=None):
+    atlas = atlas if cfg.get('online_atlas',False) else None
+    sampling = cfg['sampling']
+    options = ({key: sampling[key] for key in ('eb_tau','eb_noise_variance','max_geometry_update')
+                if key in sampling} if atlas is not None else {})
+
     def predict(lr, generator):
-        return model.restore(lr, steps=steps or cfg['sampling']['steps'],
-            generator=generator, atlas=atlas if cfg.get('online_atlas',False) else None)
+        return model.restore(lr, steps=steps or sampling['steps'],generator=generator,atlas=atlas,**options)
     return predict

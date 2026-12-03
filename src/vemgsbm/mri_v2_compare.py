@@ -9,15 +9,25 @@ import shutil
 import tempfile
 
 from .distributed import initialize_distributed
-from .jetatlas import JetAtlasRegularizer
+from .jetatlas import JetAtlasRegularizer, validate_eb_settings
 from .mri_inventory import load_inventory
 from .mri_perceptual import load_extractors
 from .mri_transforms import TTA_MODES
-from .mri_v2_train import validate
+from .mri_v2_train import evaluation_config, validate
 from .runtime import atomic_save, build_models, fingerprint, load_checkpoint, project_path, setup
 
 
-def comparison_configs(checkpoint, tta_mode="none", *, step_ablation=False):
+def _online_parameters(checkpoint,sampling):
+    atlas_settings = checkpoint['jetatlas'].get('settings',{})
+    values = dict(eb_tau=sampling.get('eb_tau',.1),
+                  eb_noise_variance=sampling.get('eb_noise_variance',.001),
+                  max_geometry_update=sampling.get('max_geometry_update',atlas_settings.get('max_geometry_update',.05)))
+    validate_eb_settings(*values.values())
+    return values
+
+
+def comparison_configs(checkpoint, tta_mode="none", *, step_ablation=False,
+                       eb_tau=None, eb_noise_variance=None, max_geometry_update=None):
     cfg=checkpoint['config']
     if tta_mode not in TTA_MODES:
         raise ValueError(f"Invalid MRI TTA mode {tta_mode!r}. Expected one of {TTA_MODES}.")
@@ -31,18 +41,26 @@ def comparison_configs(checkpoint, tta_mode="none", *, step_ablation=False):
     offline.pop('tta_mode', None)
     online=copy.deepcopy(offline)
     online['online_atlas']=True
+    overrides = dict(eb_tau=eb_tau,eb_noise_variance=eb_noise_variance,max_geometry_update=max_geometry_update)
+    online['sampling'].update({key:value for key,value in overrides.items() if value is not None})
+    _online_parameters(checkpoint,online['sampling'])
     if step_ablation:
         from .mri_v2 import is_isohat
 
-        if (not is_isohat(cfg) or cfg['sampling']['steps'] != 2 or tta_mode != 'x4'
+        if (not is_isohat(cfg) or cfg['sampling']['steps'] != 2 or tta_mode not in {'x4','x8'}
                 or cfg['sampling'].get('sampler_type', 'ode') != 'ode'):
-            raise ValueError('Step comparison requires a two-step IsoHAT ODE checkpoint and x4 TTA')
+            raise ValueError('Step comparison requires a two-step IsoHAT ODE checkpoint and x4 or x8 TTA')
         one_step = copy.deepcopy(offline)
         one_step['sampling']['steps'] = 1
         offline_tta = copy.deepcopy(offline)
         offline_tta['tta_mode'] = tta_mode
-        return {'one_step': one_step, 'offline': offline, 'online_atlas': online,
-                'offline_tta_x4': offline_tta}
+        variants = {'one_step': one_step, 'offline': offline, 'online_atlas': online,
+                    f'offline_tta_{tta_mode}': offline_tta}
+        if tta_mode == 'x8':
+            online_tta = copy.deepcopy(online)
+            online_tta['tta_mode'] = tta_mode
+            variants['online_atlas_tta_x8'] = online_tta
+        return variants
     if tta_mode == "none":
         return {'offline':offline,'online':online}
     if cfg['sampling'].get('sampler_type', 'ode') != 'ode':
@@ -68,7 +86,8 @@ def _metric_delta(current,reference):
             ('psnr','ssim','lpips','fid','local_variance_ratio','textured_region_ssim')}
 
 
-def run(checkpoint,inventory,output,device='auto',*,tta_mode="none",step_ablation=False):
+def run(checkpoint,inventory,output,device='auto',*,tta_mode="none",step_ablation=False,
+        eb_tau=None,eb_noise_variance=None,max_geometry_update=None):
     context=initialize_distributed(device)
     output=project_path(output)
     source=project_path(checkpoint)
@@ -87,8 +106,12 @@ def run(checkpoint,inventory,output,device='auto',*,tta_mode="none",step_ablatio
             return str(frozen)
         frozen=Path(context.main_call(freeze,broadcast_result=True))
         ck=load_checkpoint(frozen)
-        variants=comparison_configs(ck,tta_mode,step_ablation=step_ablation)
+        variants=comparison_configs(ck,tta_mode,step_ablation=step_ablation,eb_tau=eb_tau,
+            eb_noise_variance=eb_noise_variance,max_geometry_update=max_geometry_update)
         cfg=variants['offline']
+        online_by_mode={name:_online_parameters(ck,mode['sampling']) for name,mode in variants.items()
+                        if mode.get('online_atlas',False)}
+        eval_patch=evaluation_config(cfg)['data'].get('patch_size')
         cases,identity=load_inventory(inventory,cfg['data'],('val',))
         verify_identity(ck,identity)
         model,_=build_models(ck,context.device)
@@ -102,8 +125,9 @@ def run(checkpoint,inventory,output,device='auto',*,tta_mode="none",step_ablatio
             online_metrics_reselect_weights=False,
             inventory_sha256=fingerprint(project_path(inventory)),test_used=False,
             sampling=cfg['sampling'],validation_seed=cfg['train']['validation_seed'],world_size=context.world_size,
-            tta_mode=tta_mode,sampling_steps_by_mode={name: mode['sampling']['steps']
-                                                     for name,mode in variants.items()})
+            tta_mode=tta_mode,evaluation_patch_zyx=eval_patch,sampling_steps_by_mode={name: mode['sampling']['steps']
+                                                     for name,mode in variants.items()},
+            online_eb_by_mode=online_by_mode,online_eb_selected_from_val=False)
         context.main_call(lambda:atomic_save(manifest,output/'evaluation_identity.json',json_file=True))
         results={}
         for name,candidate in variants.items():
@@ -114,8 +138,8 @@ def run(checkpoint,inventory,output,device='auto',*,tta_mode="none",step_ablatio
             results[name]=metrics
             context.main_call(lambda:atomic_save(dict(checkpoint_sha256=source_hash,
                 online_atlas=candidate.get('online_atlas',False),tta_mode=candidate.get('tta_mode','none'),
-                sampling_steps=candidate['sampling']['steps'],
-                metrics=metrics,cases=records),folder/'val.json',json_file=True))
+                sampling_steps=candidate['sampling']['steps'],evaluation_patch_zyx=eval_patch,
+                online_eb=online_by_mode.get(name),metrics=metrics,cases=records),folder/'val.json',json_file=True))
             if context.is_main:print(json.dumps(dict(variant=name,checkpoint_sha256=source_hash,**metrics)),flush=True)
             if context.main_call(lambda:fingerprint(frozen),broadcast_result=True)!=source_hash:
                 raise RuntimeError('Frozen weights changed between evaluations')
@@ -123,14 +147,14 @@ def run(checkpoint,inventory,output,device='auto',*,tta_mode="none",step_ablatio
         report=dict(identity=manifest,results=results,
                     online_minus_offline=_metric_delta(results[online_name],results['offline']))
         if step_ablation:
-            report.update(two_steps_minus_one_step=_metric_delta(results['offline'],results['one_step']),
-                          offline_tta_minus_offline=_metric_delta(results['offline_tta_x4'],results['offline']))
-        elif tta_mode != 'none':
-            offline_tta,online_tta=results[f'offline_tta_{tta_mode}'],results[f'online_atlas_tta_{tta_mode}']
-            report.update(
-                offline_tta_minus_offline=_metric_delta(offline_tta,results['offline']),
-                online_tta_minus_online_atlas=_metric_delta(online_tta,results[online_name]),
-                online_tta_minus_offline_tta=_metric_delta(online_tta,offline_tta))
+            report['two_steps_minus_one_step']=_metric_delta(results['offline'],results['one_step'])
+        if tta_mode != 'none':
+            offline_tta=results[f'offline_tta_{tta_mode}']
+            report['offline_tta_minus_offline']=_metric_delta(offline_tta,results['offline'])
+            online_tta=results.get(f'online_atlas_tta_{tta_mode}')
+            if online_tta is not None:
+                report.update(online_tta_minus_online_atlas=_metric_delta(online_tta,results[online_name]),
+                              online_tta_minus_offline_tta=_metric_delta(online_tta,offline_tta))
         context.main_call(lambda:atomic_save(report,output/'comparison.json',json_file=True))
         return report
     finally:
@@ -143,5 +167,9 @@ if __name__=='__main__':
     p.add_argument('--output',required=True);p.add_argument('--device',default='auto')
     p.add_argument('--tta-mode',choices=TTA_MODES,default="none")
     p.add_argument('--step-ablation',action='store_true')
+    p.add_argument('--eb-tau',type=float)
+    p.add_argument('--eb-noise-variance',type=float)
+    p.add_argument('--max-geometry-update',type=float)
     a=p.parse_args();run(a.checkpoint,a.case_inventory,a.output,a.device,tta_mode=a.tta_mode,
-                         step_ablation=a.step_ablation)
+                         step_ablation=a.step_ablation,eb_tau=a.eb_tau,eb_noise_variance=a.eb_noise_variance,
+                         max_geometry_update=a.max_geometry_update)

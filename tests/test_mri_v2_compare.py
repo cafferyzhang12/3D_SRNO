@@ -35,6 +35,46 @@ def test_step_ablation_uses_four_modes_with_a_single_sampling_change():
     assert ck['config']['sampling']['steps'] == 2
 
 
+def test_progressive_ablation_uses_five_modes_with_prespecified_eb():
+    ck = checkpoint()
+    ck['config'].update(model={'architecture': 'IsoHATBridge25D'})
+    ck['config']['sampling'].update(steps=2,solver='euler',eb_tau=.3,eb_noise_variance=.01,
+                                    max_geometry_update=.05)
+    original = copy.deepcopy(ck)
+    variants = comparison_configs(ck,'x8',step_ablation=True,eb_tau=.4)
+    assert list(variants) == ['one_step','offline','online_atlas','offline_tta_x8','online_atlas_tta_x8']
+    assert [cfg['sampling']['steps'] for cfg in variants.values()] == [1,2,2,2,2]
+    assert [cfg['online_atlas'] for cfg in variants.values()] == [False,False,True,False,True]
+    assert [cfg.get('tta_mode','none') for cfg in variants.values()] == ['none','none','none','x8','x8']
+    assert [cfg['sampling']['eb_tau'] for cfg in variants.values()] == [.3,.3,.4,.3,.4]
+    assert ck == original
+    with pytest.raises(ValueError,match='EB tau'):
+        comparison_configs(ck,'x8',step_ablation=True,eb_tau=1.1)
+    with pytest.raises(ValueError,match='Maximum geometry update'):
+        comparison_configs(ck,'x8',step_ablation=True,max_geometry_update=0.)
+
+
+def test_inference_overrides_reach_the_frozen_isohat_atlas_without_affecting_offline():
+    from vemgsbm.hybrid import IsoHATBridge25D
+    from vemgsbm.mri_v2 import inference_predictor
+
+    model = IsoHATBridge25D(dim=8,groups=1,heads=2,window_size=4,bridge_width=8,
+                             refine_width=4,use_band_whitening=False).eval()
+    calls = []
+
+    class Atlas:
+        def inference_refine(self,coefficients,lr,**options):
+            calls.append(options)
+            return coefficients
+
+    lr = torch.rand(1,1,2,4,4)
+    sampling = dict(steps=2,eb_tau=.3,eb_noise_variance=.01,max_geometry_update=.027)
+    offline = inference_predictor(model,dict(sampling=sampling),Atlas())(lr,None)
+    online = inference_predictor(model,dict(sampling=sampling,online_atlas=True),Atlas())(lr,None)
+    torch.testing.assert_close(offline,online)
+    assert calls == [dict(tau_eb=.3,noise_variance=.01,max_geometry_update=.027)]
+
+
 @pytest.mark.parametrize("mode", ["x4", "x8"])
 def test_tta_modes_use_the_same_sampling_and_independent_atlas_flags(mode):
     ck = checkpoint()
@@ -52,7 +92,8 @@ def test_tta_modes_use_the_same_sampling_and_independent_atlas_flags(mode):
         comparison_configs(ck, mode)
 
 
-def test_multimode_comparison_uses_one_checkpoint_and_val_inventory(tmp_path, monkeypatch):
+@pytest.mark.parametrize('mode,ablate',[('x4',False),('x8',True)])
+def test_multimode_comparison_uses_one_checkpoint_and_val_inventory(tmp_path, monkeypatch, mode, ablate):
     from vemgsbm import mri_v2_compare as compare
 
     source = tmp_path / "best.pt"
@@ -69,6 +110,10 @@ def test_multimode_comparison_uses_one_checkpoint_and_val_inventory(tmp_path, mo
               manifest_sha256=hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest())
     ck["config"].update(train=dict(seed=17, validation_seed=23),
                         perceptual=dict(weights_dir=str(tmp_path)))
+    ck['config']['data'].update(patch_size=[7,256,256],scale=4)
+    if ablate:
+        ck['config'].update(model={'architecture':'IsoHATBridge25D'},evaluation={'patch_size':[5,512,512]})
+        ck['config']['sampling']['steps'] = 2
     val_cases, model = [object()], object()
     loads, modes = [], []
 
@@ -96,20 +141,24 @@ def test_multimode_comparison_uses_one_checkpoint_and_val_inventory(tmp_path, mo
     monkeypatch.setattr(compare, "setup", lambda *args: None)
     monkeypatch.setattr(compare, "validate", validate)
     monkeypatch.setattr(compare.JetAtlasRegularizer, "from_payload", lambda payload: torch.nn.Identity())
-    report = compare.run(source, inventory, output, "cpu", tta_mode="x4")
+    report = compare.run(source, inventory, output, "cpu", tta_mode=mode,step_ablation=ablate,
+                         eb_tau=.3,eb_noise_variance=.01,max_geometry_update=.05)
     assert len(loads) == 1
-    assert modes == [
+    assert modes == ([('one_step',False,'none')] if ablate else []) + [
         ("offline", False, "none"), ("online_atlas", True, "none"),
-        ("offline_tta_x4", False, "x4"), ("online_atlas_tta_x4", True, "x4"),
+        (f"offline_tta_{mode}", False, mode), (f"online_atlas_tta_{mode}", True, mode),
     ]
     assert not list(scratch.iterdir())
     assert report["identity"]["selection"] == "offline_VAL_best"
     assert report["identity"]["test_used"] is False
+    assert report['identity']['evaluation_patch_zyx'] == ([5,512,512] if ablate else [7,256,256])
     assert report["online_minus_offline"]["psnr"] == 1
     assert report["offline_tta_minus_offline"]["psnr"] == 2
     assert report["online_tta_minus_online_atlas"]["psnr"] == 2
     mode_reports = [json.loads((output / name / "val.json").read_text()) for name, _, _ in modes]
     assert {row["checkpoint_sha256"] for row in mode_reports} == {report["identity"]["checkpoint_sha256"]}
+    assert [row['online_eb'] for row in mode_reports if row['online_atlas']] == [
+        dict(eb_tau=.3,eb_noise_variance=.01,max_geometry_update=.05)]*2
 
 
 @pytest.mark.parametrize('field,value', [
