@@ -568,7 +568,7 @@ class IsoHATBridge25D(nn.Module):
                  frequency_split=True, sampler_type="ode", solver="euler", temperature=0.,
                  gradient_checkpointing=True, base_interpolation="bicubic", refinement_chunk=4,
                  bridge_width=64, *, window_sizes=None, use_overlap=True, bridge_blocks=1,
-                 bridge_window_size=8):
+                 bridge_window_size=8, residual_correction=False):
         super().__init__()
         if (any(type(value) is not int or value < 1 for value in (dim, groups, window_size, heads, refine_width, bridge_width))
                 or dim % heads or window_size < 4 or window_size % 2):
@@ -623,6 +623,13 @@ class IsoHATBridge25D(nn.Module):
             self.bridge = nn.Sequential(self.bridge, WindowAttention25D(bridge_width, heads, bridge_window_size),
                                         _GatedChannelAttention25D(bridge_width))
         self.endpoint = nn.Conv3d(bridge_width, 16, (1,3,3), padding=(0,1,1))
+        self.residual_correction = residual_correction
+        if residual_correction:
+            if solver != 'euler' or state_codec != 'pixel_unshuffle' or not use_band_whitening:
+                raise ValueError('Residual correction needs Euler and TRAIN-whitened pixel phases')
+            self.correction = nn.Conv3d(bridge_width, 16, (1,3,3), padding=(0,1,1))
+            nn.init.normal_(self.correction.weight, std=1.e-4)
+            nn.init.zeros_(self.correction.bias)
         self.refinement = PixelRefinement(bridge_width, refine_width)
         for head in (self.endpoint, self.refinement.output):
             nn.init.normal_(head.weight, std=1.e-3)
@@ -729,7 +736,8 @@ class IsoHATBridge25D(nn.Module):
     def initial_state(self, lr, base, generator=None):
         return self.zero_state(lr, base)
 
-    def forward(self, state, condition, time, direction=0, bound=None, *, predict_noise=False, trusted_time=False):
+    def forward(self, state, condition, time, direction=0, bound=None, *, predict_noise=False,
+                trusted_time=False, correction=False):
         if state.ndim != 5 or state.shape[1] != 16:
             raise ValueError("Expected B16ZYX bridge state")
         if predict_noise:
@@ -741,7 +749,16 @@ class IsoHATBridge25D(nn.Module):
         anchor = self.condition(condition)
         mixed = self.norm(anchor + self.state(state))
         features = self.bridge(anchor + mixed*(1+gain.to(mixed)) + bias.to(mixed))
+        if correction:
+            if not self.residual_correction:
+                raise ValueError('No residual correction head in this model')
+            return self.correction(features), features
         return self.endpoint(features), features
+
+    def correct_endpoint(self, anchor, midpoint, condition):
+        """Keep the skip clean even when the conditioning midpoint is perturbed."""
+        delta, features = self(midpoint, condition, .5, trusted_time=True, correction=True)
+        return anchor.detach().float() + delta.float(), features, delta.float()
 
     def decode_prediction(self, coefficients, base, condition, bridge_features=None):
         reconstruction = base + self.codec.decode(self.denormalize_state(coefficients))
@@ -759,7 +776,7 @@ class IsoHATBridge25D(nn.Module):
     @torch.no_grad()
     def restore(self, lr, base=None, steps=2, sigma=None, generator=None, atlas=None, noise_steps=None,
                 sampler_type=None, solver=None, initial_state=None, *, eb_tau=None, eb_noise_variance=None,
-                max_geometry_update=None):
+                max_geometry_update=None, midpoint_override=None):
         from .frequency_bridge import integrate_frequency_bridge
 
         if sampler_type not in {None, "ode"} or sigma not in {None, 0.} or noise_steps is not None:
@@ -781,6 +798,25 @@ class IsoHATBridge25D(nn.Module):
             refined = atlas.inference_refine(haar, lr, **eb_options)
             return self.from_atlas_coefficients(torch.cat((haar[:, :1], refined[:, 1:]), dim=1))
 
+        if midpoint_override is not None and (not self.residual_correction or steps != 2):
+            raise ValueError('Midpoint interventions require two correction steps')
+        if self.residual_correction:
+            if steps not in (1, 2) or (solver or self.solver) != 'euler' or initial_state is not None:
+                raise ValueError('Residual correction requires one or two Euler steps from zero')
+            first, features = predict(state, 0.)
+            endpoint = first
+            if steps == 2:
+                midpoint = .5*first.float()
+                if midpoint_override is not None:
+                    midpoint = midpoint_override(midpoint)
+                    if midpoint.shape != first.shape or not torch.isfinite(midpoint).all():
+                        raise ValueError('Invalid intervention midpoint')
+                endpoint, features, _ = self.correct_endpoint(first, midpoint, condition)
+            if atlas is not None:
+                endpoint = shrink(endpoint, 1.)
+            if not torch.isfinite(endpoint).all():
+                raise FloatingPointError('Nonfinite corrected endpoint')
+            return self.decode_prediction(endpoint, base, condition, bridge_features=features)
         endpoint, features = integrate_frequency_bridge(
             predict, state, steps, solver=solver or self.solver, return_aux=True,
             shrink=shrink if atlas is not None else None, preserve_ll=False)

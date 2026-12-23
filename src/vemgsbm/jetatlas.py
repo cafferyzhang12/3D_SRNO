@@ -372,8 +372,11 @@ class SoftAtlasRouter(nn.Module):
         logits,ids = self(lr_features,state).topk(self.top_m,-1)
         return ids,logits.softmax(-1)
 
-    def distillation_loss(self, lr_features, state, teacher):
-        return F.kl_div(self(lr_features,state).log_softmax(-1),teacher.detach(),reduction='batchmean')
+    def distillation_loss(self, lr_features, state, teacher, *, per_site=False):
+        logits = self(lr_features,state).log_softmax(-1)
+        if per_site:
+            return F.kl_div(logits,teacher.detach(),reduction='none').sum(-1)
+        return F.kl_div(logits,teacher.detach(),reduction='batchmean')
 
 class JetAtlasRegularizer(nn.Module):
     """Case-cross-fitted PCA, jets and routers in the supplied coefficient units.
@@ -525,16 +528,32 @@ class JetAtlasRegularizer(nn.Module):
         # Fill shortages from any remaining stratum without duplicate sites.
         return (priorities+selected).topk(count,dim=-1).indices
 
-    def forward(self,prediction,target,case_ids,lr_features=None,state=None,reference=None,*,potential_bound=None):
+    def forward(self,prediction,target,case_ids,lr_features=None,state=None,reference=None,*,
+                potential_bound=None,final_prediction=None,final_fraction=0.):
+        """Supervise paired endpoint and post-refinement Haar residuals on shared sites.
+
+        All coefficient tensors use the fitted atlas units. The optional bridge
+        state affects endpoint routing only. Each final prediction is routed
+        using its own high frequencies. Both branches use the same HR teacher.
+        """
+        if type(final_fraction) not in (float,int) or not 0 <= final_fraction <= 1:
+            raise ValueError('final_fraction must be a finite number in [0,1]')
+        if final_fraction and final_prediction is None:
+            raise ValueError('A positive final_fraction requires final_prediction')
+        if final_prediction is not None and (final_prediction.shape != prediction.shape
+                                              or final_prediction.device != prediction.device):
+            raise ValueError('Final and endpoint Haar predictions must align')
         # QR/SVD/Gram solves and distance kernels require float32 under bf16 AMP.
         # Casts preserve the graph back to the image network and LR encoder.
         with torch.autocast(device_type=prediction.device.type, enabled=False):
             return self._forward(prediction.float(),target.float(),case_ids,
                 None if lr_features is None else lr_features.float(),
                 None if state is None else state.float(),
-                None if reference is None else reference.float(),potential_bound)
+                None if reference is None else reference.float(),potential_bound,
+                final_prediction.float() if final_fraction else None, final_fraction)
 
-    def _forward(self,prediction,target,case_ids,lr_features=None,state=None,reference=None,potential_bound=None):
+    def _forward(self,prediction,target,case_ids,lr_features,state,reference,potential_bound,
+                 final_prediction,final_fraction):
         if prediction.shape != target.shape or not case_ids or len(case_ids) != len(prediction) or any(c not in self.folds for c in case_ids):
             raise ValueError('TRAIN geometry needs paired coefficients and known cross-fit case IDs')
         if prediction.ndim != 5 or prediction.shape[1] != 16:
@@ -555,14 +574,24 @@ class JetAtlasRegularizer(nn.Module):
         pred_rows = _site_rows(prediction[:,1:],locations,1).reshape(b,count,3,135)
         truth_rows = _site_rows(target.detach()[:,1:],locations,1).reshape_as(pred_rows)
         state_rows = pred_rows[:,:,0] if state is None else _site_rows(state[:,1:],sites,1)
+        # Stack sparse neighborhoods only. The readout axis (one or two)
+        # reuses the sampled indices, PCA teacher, chart fit and tangent frame.
+        if final_prediction is not None:
+            final_rows = _site_rows(final_prediction[:,1:],locations,1).reshape_as(pred_rows)
+            pred_rows = torch.stack((pred_rows,final_rows),2)
+            state_rows = torch.stack((state_rows,final_rows[:,:,0]),2)
+        else:
+            pred_rows = pred_rows.unsqueeze(2)
+            state_rows = state_rows.unsqueeze(2)
         lr_rows = _site_rows(lr_grid,sites,int(lr_grid.shape[1]!=self.lr_dim))
 
         groups = [[] for _ in self.atlases]
         for index,case in enumerate(case_ids):
             groups[self.folds[case]].append(index)
-        values = {key:prediction.new_zeros(()) for key in ('jet_asym','jet_neighbor','jet_potential','router_kl')}
+        readouts = pred_rows.shape[2]
+        values = {key:prediction.new_zeros(readouts) for key in ('jet_asym','jet_neighbor','jet_potential','router_kl')}
         if potential_bound is not None:
-            values['jet_potential_raw'] = prediction.new_zeros(())
+            values['jet_potential_raw'] = prediction.new_zeros(readouts)
         for fold,indices in enumerate(groups):
             if indices:
                 selected = torch.tensor(indices,device=prediction.device)
@@ -578,6 +607,12 @@ class JetAtlasRegularizer(nn.Module):
             float(self.settings.get('neighbor_weight',.1))*values['jet_neighbor']+
             float(self.settings.get('potential_weight',.01))*values['jet_potential']+
             float(self.settings.get('router_weight',.01))*values['router_kl'])
+        if final_prediction is not None:
+            endpoint_loss,final_loss = values['loss'].unbind()
+            values = {k:(1-final_fraction)*v[0]+final_fraction*v[1] for k,v in values.items()}
+            values.update(jet_endpoint_loss=endpoint_loss,jet_final_loss=final_loss)
+        else:
+            values = {k:v[0] for k,v in values.items()}
         values['jet_query_sites']=prediction.new_tensor(b*count)
         return values
 
@@ -588,8 +623,9 @@ class JetAtlasRegularizer(nn.Module):
             teacher = atlas.distribution(y)
             _,jacobian,form,_ = atlas._projection_jet(y,teacher.argmax(-1),gn_steps=1)
             tangent,triangle = torch.linalg.qr(jacobian,mode='reduced')
-        # Anchor, right and down error use one target chart and tangent frame.
-        error = ((prediction-target) @ pca.basis).flatten(0,1)
+        # One triangular solve with three right-hand sides per readout.
+        b,count,readouts = prediction.shape[:3]
+        error = ((prediction-target.unsqueeze(2)) @ pca.basis).reshape(b*count,3*readouts,-1)
         tangent_coordinates = tangent.mT @ error.mT
         coordinates = torch.linalg.solve_triangular(triangle,tangent_coordinates,upper=True).mT
         qform = (coordinates @ form.flatten(-2)).reshape(*coordinates.shape,error.shape[-1])
@@ -598,16 +634,18 @@ class JetAtlasRegularizer(nn.Module):
         curvature = safe_vector(curvature,float(self.settings.get('curvature_limit',1.)))
         corrected = error-.5*curvature
         normal = corrected-(corrected @ tangent) @ tangent.mT
-        asym = (float(self.settings.get('normal_weight',1.))*normal[:,0].square().mean()+
-            float(self.settings.get('tangent_weight',.05))*(tangent @ tangent_coordinates[...,:1]).square().mean())
-        neighbor_cost = (normal[:,:1]-normal[:,1:]).square().mean(-1).reshape_as(valid)
-        neighbor = ((neighbor_cost*valid).sum((1,2))/valid.sum((1,2)).clamp_min(1)).mean()
+        normal = normal.reshape(b*count,readouts,3,-1)
+        asym = (float(self.settings.get('normal_weight',1.))*normal[:,:,0].square().mean((0,2))+
+            float(self.settings.get('tangent_weight',.05))*(tangent @ tangent_coordinates[...,::3]).square().mean((0,1)))
+        neighbor_cost = (normal[:,:,:1]-normal[:,:,1:]).square().mean(-1).reshape(b,count,readouts,2)
+        neighbor = ((neighbor_cost*valid.unsqueeze(2)).sum((1,3))/valid.sum((1,2)).clamp_min(1)[:,None]).mean(0)
 
         state = pca(state).flatten(0,1)
-        lr = lr.flatten(0,1)
-        distillation = router.distillation_loss(lr,state.detach(),teacher)
+        lr = lr.flatten(0,1)[:,None].expand(-1,readouts,-1)
+        distillation = router.distillation_loss(lr,state.detach(),teacher[:,None].expand(-1,readouts,-1),
+                                               per_site=True).mean(0)
         ids,weights = router.route(lr,state)
-        expanded = state[:,None].expand(-1,ids.shape[-1],-1)
+        expanded = state.unsqueeze(-2).expand(-1,-1,ids.shape[-1],-1)
         local = atlas.query_projection_only(expanded,chart_ids=ids)
         surface = (expanded-local['projection']).square().mean(-1)
         support = F.softplus(local['support_distance']/float(self.settings.get('support_temperature',.25))).square()
@@ -616,11 +654,11 @@ class JetAtlasRegularizer(nn.Module):
         values = dict(jet_asym=asym,jet_neighbor=neighbor,router_kl=distillation)
         if potential_bound is not None:
             with torch.no_grad():
-                values['jet_potential_raw'] = (weights*cost).sum(-1).mean()
+                values['jet_potential_raw'] = (weights*cost).sum(-1).mean(0)
             # A single unrepresentative narrow chart must not dominate the
             # whole mixed-chart batch. Near support, tanh preserves the slope.
             cost = potential_bound*(cost/potential_bound).tanh()
-        values['jet_potential'] = (weights*cost).sum(-1).mean()
+        values['jet_potential'] = (weights*cost).sum(-1).mean(0)
         return values
 
     def _online_delta(self,coefficients,lr_features,*,tau_eb=None,noise_variance=.001,curvature=False,

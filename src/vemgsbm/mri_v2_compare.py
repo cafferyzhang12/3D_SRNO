@@ -1,20 +1,116 @@
 """Whole-case VAL comparison of offline, online-atlas and TTA inference."""
 import argparse
 import copy
+from functools import lru_cache
 import hashlib
+import itertools
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import tempfile
 
+import torch
+
 from .distributed import initialize_distributed
+from .infer import tile_starts
 from .jetatlas import JetAtlasRegularizer, validate_eb_settings
+from .mri_compare import paired_comparison
+from .mri_infer import _read_lq, make_mri_tile
 from .mri_inventory import load_inventory
 from .mri_perceptual import load_extractors
 from .mri_transforms import TTA_MODES
 from .mri_v2_train import evaluation_config, validate
 from .runtime import atomic_save, build_models, fingerprint, load_checkpoint, project_path, setup
+
+
+MIDPOINT_INTERVENTIONS = ('midpoint_zero', 'midpoint_cross_case')
+
+
+def _donor_map(cases, seed):
+    """A global derangement, independent of rank, case order and tile batch size."""
+    if len(cases) < 2 or len({c.id.casefold() for c in cases}) != len(cases):
+        raise ValueError('Cross-case midpoint evaluation requires at least two distinct VAL cases')
+    ordered = sorted(cases, key=lambda c: hashlib.sha256(f'{seed}:{c.id}'.encode()).digest())
+    return {case.id: ordered[(i+1) % len(ordered)] for i, case in enumerate(ordered)}
+
+
+def _donor_tiles(case, patch):
+    """Cycle over a donor's native LR tiles. Respect gaps and never read the paired HR."""
+    depth, height, width = patch
+    scale = case.scale
+    ys = tile_starts(case.lr_shape[0], height//scale, max(1, height//scale//2))
+    xs = tile_starts(case.lr_shape[1], width//scale, max(1, width//scale//2))
+
+    @lru_cache(maxsize=2*depth)
+    def read(index):
+        return _read_lq(case, index)
+
+    if not case.lq:
+        raise ValueError('Empty midpoint donor')
+    while True:
+        for run in case.runs:
+            zs = tile_starts(run[1]-run[0], depth, max(1, depth//2))
+            for z,y,x in itertools.product(zs,ys,xs):
+                yield make_mri_tile(case,run,(z,y*scale,x*scale),patch,scale,
+                                    reader=read,with_native_lr=True)[2]
+
+
+class MidpointProbe:
+    """Change only the correction input. The recipient retains its own clean skip."""
+
+    def __init__(self, model, intervention, donors, patch, device):
+        if intervention not in MIDPOINT_INTERVENTIONS:
+            raise ValueError('Unknown midpoint intervention')
+        self.model, self.intervention = model, intervention
+        self.donors, self.patch = donors, patch
+        self.totals = torch.zeros(4, dtype=torch.float64, device=device)
+
+    def __call__(self, case, normal_predictor):
+        tiles = None
+        if self.intervention == 'midpoint_cross_case':
+            tiles = _donor_tiles(self.donors[case.id], self.patch)
+
+        @torch.no_grad()
+        def predict(lr, generator):
+            replacement = None
+            if tiles is not None:
+                donor = torch.cat([next(tiles) for _ in range(len(lr))]).to(lr)
+                state = self.model.initial_state(donor,self.model.prepare_base(donor))
+                first, _ = self.model(state,self.model.lr_encoder(donor),0.,trusted_time=True)
+                replacement = .5*first.float()
+
+            def override(clean):
+                changed = torch.zeros_like(clean) if replacement is None else replacement
+                self.totals[0] += (changed-clean).square().sum(dtype=torch.float64)
+                self.totals[1] += clean.numel()
+                return changed
+
+            result = self.model.restore(lr,steps=2,generator=generator,midpoint_override=override)
+            # Both paths are deterministic. Score the response even when case-level
+            # gains and regressions cancel or the final image is clipped.
+            reference = normal_predictor(lr,generator)
+            self.totals[2] += (result-reference).square().sum(dtype=torch.float64)
+            self.totals[3] += result.numel()
+            return result
+
+        return predict
+
+    def summarize(self, context):
+        input_sse, input_count, output_sse, output_count = context.sum(self.totals.tolist())
+        if not input_count or not output_count:
+            raise RuntimeError('No midpoint intervention was observed')
+        return dict(midpoint_change_rms=math.sqrt(input_sse/input_count),
+                    unblended_sr_change_rms=math.sqrt(output_sse/output_count))
+
+
+def _paired_summary(cases, records):
+    """Wrap the flat VAL records in the historical case-bootstrap schema."""
+    fingerprints = {case.id: case.fingerprint for case in cases}
+    return dict(split='val',subset={'case_ids': sorted(fingerprints)},
+                cases=[dict(case_id=row['case_id'],metrics=row,input_fingerprint=fingerprints[row['case_id']])
+                       for row in records])
 
 
 def _online_parameters(checkpoint,sampling):
@@ -60,6 +156,8 @@ def comparison_configs(checkpoint, tta_mode="none", *, step_ablation=False,
             online_tta = copy.deepcopy(online)
             online_tta['tta_mode'] = tta_mode
             variants['online_atlas_tta_x8'] = online_tta
+        if cfg['model'].get('residual_correction',False):
+            variants.update({name: copy.deepcopy(offline) for name in MIDPOINT_INTERVENTIONS})
         return variants
     if tta_mode == "none":
         return {'offline':offline,'online':online}
@@ -114,6 +212,8 @@ def run(checkpoint,inventory,output,device='auto',*,tta_mode="none",step_ablatio
         eval_patch=evaluation_config(cfg)['data'].get('patch_size')
         cases,identity=load_inventory(inventory,cfg['data'],('val',))
         verify_identity(ck,identity)
+        donors = (_donor_map(cases['val'],cfg['train']['validation_seed'])
+                  if 'midpoint_cross_case' in variants else {})
         model,_=build_models(ck,context.device)
         atlas=JetAtlasRegularizer.from_payload(ck['jetatlas']).to(context.device)
         atlas.load_state_dict(ck['jetatlas_state'])
@@ -128,17 +228,30 @@ def run(checkpoint,inventory,output,device='auto',*,tta_mode="none",step_ablatio
             tta_mode=tta_mode,evaluation_patch_zyx=eval_patch,sampling_steps_by_mode={name: mode['sampling']['steps']
                                                      for name,mode in variants.items()},
             online_eb_by_mode=online_by_mode,online_eb_selected_from_val=False)
+        if donors:
+            manifest.update(midpoint_donors={key:case.id for key,case in donors.items()},
+                            midpoint_protocol='The first-step skip stays fixed while the midpoint is zeroed or taken from another VAL LR case')
         context.main_call(lambda:atomic_save(manifest,output/'evaluation_identity.json',json_file=True))
         results={}
+        responses, paired = {}, {}
         for name,candidate in variants.items():
             setup(candidate['train']['seed'],str(context.device),candidate['train'].get('threads',4))
             folder=output/name
             context.main_call(lambda:folder.mkdir())
-            metrics,records=validate(model,cases['val'],candidate,context,folder,atlas,extractors)
+            options = {}
+            intervention = name if name in MIDPOINT_INTERVENTIONS else None
+            if intervention:
+                options['predictor_factory'] = MidpointProbe(model,name,donors,eval_patch,context.device)
+            metrics,records=validate(model,cases['val'],candidate,context,folder,atlas,extractors,**options)
+            if intervention:
+                responses[name] = options['predictor_factory'].summarize(context)
+            if donors and (intervention or name=='offline'):
+                paired[name] = _paired_summary(cases['val'],records)
             results[name]=metrics
             context.main_call(lambda:atomic_save(dict(checkpoint_sha256=source_hash,
                 online_atlas=candidate.get('online_atlas',False),tta_mode=candidate.get('tta_mode','none'),
                 sampling_steps=candidate['sampling']['steps'],evaluation_patch_zyx=eval_patch,
+                midpoint_intervention=intervention,midpoint_response=responses.get(name),
                 online_eb=online_by_mode.get(name),metrics=metrics,cases=records),folder/'val.json',json_file=True))
             if context.is_main:print(json.dumps(dict(variant=name,checkpoint_sha256=source_hash,**metrics)),flush=True)
             if context.main_call(lambda:fingerprint(frozen),broadcast_result=True)!=source_hash:
@@ -148,6 +261,12 @@ def run(checkpoint,inventory,output,device='auto',*,tta_mode="none",step_ablatio
                     online_minus_offline=_metric_delta(results[online_name],results['offline']))
         if step_ablation:
             report['two_steps_minus_one_step']=_metric_delta(results['offline'],results['one_step'])
+        if donors:
+            report['midpoint_dependence'] = {
+                name: dict(**responses[name],
+                           intervention_minus_offline=_metric_delta(results[name],results['offline']),
+                           paired_case_bootstrap=paired_comparison(paired['offline'],paired[name]))
+                for name in MIDPOINT_INTERVENTIONS}
         if tta_mode != 'none':
             offline_tta=results[f'offline_tta_{tta_mode}']
             report['offline_tta_minus_offline']=_metric_delta(offline_tta,results['offline'])

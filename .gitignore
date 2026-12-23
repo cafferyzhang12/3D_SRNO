@@ -44,3 +44,4 @@ outputs/
 slurm-*.out
 *.log
 /reports/test_tmp*/
+/tmp/

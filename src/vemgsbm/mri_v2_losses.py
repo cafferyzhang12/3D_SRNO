@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 
 import torch
 from torch import nn
@@ -12,7 +13,8 @@ from .mri_metrics import mean_xy_ssim
 
 
 DEFAULT_WEIGHTS = dict(charbonnier=1., ssim=.5, msssim=.1,
-                       fft_log=.005, fft_complex=.02, local_std=.03, lpips=0., grad_l1=0.)
+                       fft_log=.005, fft_complex=.02, local_std=.03, lpips=0., grad_l1=0.,
+                       normalized_mse=0., texture_ssim=0.)
 
 
 def _validate_pair(prediction, reference):
@@ -75,6 +77,34 @@ def _ssim_components(moments):
     return luminance, contrast_structure
 
 
+@torch.no_grad()
+def _texture_mask(y, mean, variance):
+    """Match textured_region_ssim's TRAIN HR mask per slice, without CPU sync."""
+    window = y.shape[-1]-mean.shape[-1]+1
+    gradient = F.pad((y[..., 1:]-y[..., :-1]).abs(), (0, 1, 0, 0))
+    gradient.add_(F.pad((y[..., 1:, :]-y[..., :-1, :]).abs(), (0, 0, 0, 1)))
+    gradient = F.avg_pool2d(gradient, window, 1)[:, 0]
+    foreground = mean > 2/255
+    # Only the top decile and its lower neighbour are needed for p90.
+    # Negative padding keeps an empty slice finite and below every gradient.
+    flat = gradient.flatten(1)
+    k = min(flat.shape[1], (flat.shape[1]-1)//10+2)
+    top = flat.masked_fill(~foreground.flatten(1), -1.).topk(k, dim=1).values
+    last = (foreground.flatten(1).sum(1, keepdim=True)-1).clamp_min(0)
+    rank = last.float()*.9
+    lower, upper = rank.floor().long(), rank.ceil().long()
+    threshold = top.gather(1, last-lower).lerp(top.gather(1, last-upper), rank-lower)
+    return foreground & (variance >= 1.e-4) & ((gradient < threshold[..., None]) | (gradient == 0))
+
+
+def _texture_ssim_loss(score, mask, reduce):
+    """Equal nonempty-slice weight within each separate reconstruction group."""
+    counts = mask.sum((-2, -1))
+    valid = (counts > 0).to(score)
+    deficit = ((1-score)*mask).sum((-2, -1))/counts.clamp_min(1)
+    return reduce(deficit)/reduce(valid).clamp_min(1.e-8)
+
+
 def fast_train_ssim(prediction, reference):
     """Float32 full-batch SSIM with the evaluation window and covariance convention."""
     _validate_pair(prediction, reference)
@@ -116,7 +146,7 @@ def _multiscale_ssim(x, y, first_components, levels=4, *, reduce=torch.mean):
 
 
 class ReconstructionLoss(nn.Module):
-    """Configurable physical-space loss; no HR-dependent rescaling or sampling.
+    """Image loss with optional TRAIN-normalized MSE and HR texture supervision.
 
     ``config`` is a weight mapping, or contains a ``weights`` mapping. Optional
     LPIPS models must be supplied explicitly and use frozen pretrained weights.
@@ -124,10 +154,21 @@ class ReconstructionLoss(nn.Module):
     def __init__(self, config=None, lpips_model=None):
         super().__init__()
         config = dict(config or {})
-        supplied = config.get("weights", config)
-        settings = {key: value for key, value in supplied.items() if key in DEFAULT_WEIGHTS}
-        self.weights = {**DEFAULT_WEIGHTS, **settings}
-        if any(not math.isfinite(float(v)) or float(v) < 0 for v in self.weights.values()):
+        # ssim_chunk_slices is retained in historical v2 configuration files.
+        options = {"charbonnier_epsilon", "ssim_chunk_slices"}
+        if "weights" in config:
+            supplied = config["weights"]
+            if not isinstance(supplied, Mapping):
+                raise ValueError("Reconstruction weights must be a mapping")
+            unknown = config.keys()-options-{"weights"}
+        else:
+            supplied = {k: v for k, v in config.items() if k not in options}
+            unknown = set()
+        unknown.update(supplied.keys()-DEFAULT_WEIGHTS.keys())
+        if unknown:
+            raise ValueError(f"Unknown reconstruction loss settings: {sorted(unknown)}")
+        self.weights = {**DEFAULT_WEIGHTS, **{k: float(v) for k, v in supplied.items()}}
+        if any(not math.isfinite(v) or v < 0 for v in self.weights.values()):
             raise ValueError("Reconstruction weights must be finite and nonnegative")
         self.epsilon = float(config.get("charbonnier_epsilon", 1.e-3))
         if not math.isfinite(self.epsilon) or self.epsilon <= 0:
@@ -142,8 +183,8 @@ class ReconstructionLoss(nn.Module):
         if lpips_model is not None:
             lpips_model.eval().requires_grad_(False)
 
-    def forward(self, prediction, reference, *, split_at=None):
-        """Return scalar terms or two sets of terms from one image batch."""
+    def forward(self, prediction, reference, *, split_at=None, residual_scale=None):
+        """Use one frozen TRAIN residual std across both groups and all slices."""
         _validate_pair(prediction, reference)
         if split_at is not None and not 0 < split_at < len(prediction):
             raise ValueError('Both reconstruction groups must contain images')
@@ -160,22 +201,44 @@ class ReconstructionLoss(nn.Module):
             p, r = prediction.float(), reference.float()
             zero = p.new_zeros(() if split_at is None else (2,))
             terms = {}
-            terms["charbonnier"] = (reduce(((p-r).square()+self.epsilon**2).sqrt())-self.epsilon
+            squared_error = (p-r).square() if self.weights["charbonnier"] or self.weights["normalized_mse"] else None
+            terms["charbonnier"] = (reduce((squared_error+self.epsilon**2).sqrt())-self.epsilon
                                     if self.weights["charbonnier"] else zero)
+            if self.weights["normalized_mse"]:
+                if residual_scale is None:
+                    raise ValueError("normalized_mse requires a frozen TRAIN residual_scale")
+                scale = torch.as_tensor(residual_scale, device=p.device, dtype=p.dtype).detach()
+                if scale.numel() != 1:
+                    raise ValueError("residual_scale must be one shared TRAIN standard deviation")
+                scale = scale.reshape(())
+                valid_scale = torch.isfinite(scale) & (scale > 0)
+                if scale.is_cuda:
+                    torch._assert_async(valid_scale, "Invalid TRAIN residual_scale")
+                elif not valid_scale:
+                    raise ValueError("residual_scale must be positive and finite")
+                mse = reduce(squared_error)
+                terms["normalized_mse"] = mse/(scale.square()+1.e-12)
+            del squared_error
             if self.weights["grad_l1"]:
                 # Sobel is linear, so filtering the residual needs just one
                 # convolution for both images and both in-plane derivatives.
                 edge_error = F.conv2d(image_planes(p-r), self.sobel.to(p))
                 terms["grad_l1"] = reduce((edge_error.square()+self.epsilon**2).sqrt())-self.epsilon
             terms.update(ssim=zero, msssim=zero, local_std=zero)
-            structure_loss = bool(self.weights["ssim"] or self.weights["msssim"])
+            structure_loss = bool(self.weights["ssim"] or self.weights["msssim"] or self.weights["texture_ssim"])
             if structure_loss or self.weights["local_std"]:
                 x, y = image_planes(p), image_planes(r)
                 moments = _paired_moments(x, y, covariance=structure_loss)
                 if structure_loss:
                     components = _ssim_components(moments)
-                    if self.weights["ssim"]:
-                        terms["ssim"] = 1-reduce(components[0]*components[1])
+                    if self.weights["ssim"] or self.weights["texture_ssim"]:
+                        score = components[0]*components[1]
+                        if self.weights["ssim"]:
+                            terms["ssim"] = 1-reduce(score)
+                        if self.weights["texture_ssim"]:
+                            mask = _texture_mask(y, moments[1], moments[3])
+                            terms["texture_ssim"] = _texture_ssim_loss(score, mask, reduce)
+                        del score
                     if self.weights["msssim"]:
                         terms["msssim"] = 1-_multiscale_ssim(x, y, components, reduce=reduce)
                 if self.weights["local_std"]:
@@ -196,6 +259,8 @@ class ReconstructionLoss(nn.Module):
             else:
                 terms["lpips"] = zero
             terms["loss"] = sum(self.weights[key]*value for key, value in terms.items())
+            if self.weights["normalized_mse"]:
+                terms["raw_mse"] = mse.detach()
             if split_at is not None:
                 return tuple({key: value[index] for key, value in terms.items()} for index in range(2))
             return terms
@@ -216,6 +281,6 @@ def gradient_diagnostics(terms, parameters, weights=None):
     return {name: {**row, "norm_share": row["weighted_norm"]/max(total, 1.e-30)} for name, row in norms.items()}
 
 
-def reconstruction_terms(prediction, reference, config=None, lpips_model=None):
+def reconstruction_terms(prediction, reference, config=None, lpips_model=None, *, residual_scale=None):
     """Functional adapter for objectives; reuses the supplied frozen LPIPS model."""
-    return ReconstructionLoss(config, lpips_model)(prediction, reference)
+    return ReconstructionLoss(config, lpips_model)(prediction, reference, residual_scale=residual_scale)

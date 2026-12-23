@@ -25,6 +25,10 @@ PROGRESSIVE_CANDIDATES = (
     ((32, 2), (48, 3), (48, 4), (32, 3)),
     ((12, 2), (8, 2), (8, 1), (4, 2)),
 )
+CORRECTION_CANDIDATES = (
+    ((48, 4), (32, 2), (32, 4), (24, 4)),
+    ((12, 2), (8, 2), (8, 3), (4, 4)),
+)
 STAGES = ('dataloader_h2d', 'lr_encoder', 'bridge_head', 'pixel_refinement',
           'reconstruction_loss', 'jetatlas_regularizer', 'backward', 'optimizer_and_ema_step')
 
@@ -205,6 +209,8 @@ def rank_trial(args):
                 timer.wrap(module, method, name, stack)
             groups = dict(lr_encoder=list(model.lr_encoder.parameters()), refinement=list(model.refinement.parameters()),
                           jetatlas=[p for p in atlas.parameters() if p.requires_grad])
+            if model.residual_correction:
+                groups['correction'] = list(model.correction.parameters())
             other = {id(p) for group in groups.values() for p in group}
             groups['bridge_head'] = [p for p in parameters if id(p) not in other]
             for index in range(steps + bool(tail_batch)):
@@ -230,6 +236,13 @@ def rank_trial(args):
                     raise FloatingPointError('Nonfinite preflight loss')
                 with timer.mark('backward'):
                     terms['loss'].backward()
+                if model.residual_correction and index == steps-1:
+                    required = ('jet_final_loss', 'jet_endpoint_loss', 'correction_loss',
+                                'bridge_normalized_mse', 'bridge_texture_ssim')
+                    if not torch.stack([terms[k].detach() for k in required]).isfinite().all():
+                        raise FloatingPointError('Nonfinite correction supervision')
+                    if not model.correction.weight.grad.norm() > 0:
+                        raise RuntimeError('Inactive correction head')
                 if not timed and (index in {0, steps-1} or args.quality and index % 8 == 0):
                     gradients.append({name: float(torch.stack([p.grad.detach().float().norm()
                                          for p in group if p.grad is not None]).norm())
@@ -386,7 +399,10 @@ def progressive_preflight(cfg,scratch,devices,trial):
     selected = copy.deepcopy(cfg)
     stage_reports = []
     val_seconds = None
-    for stage,candidates in enumerate(PROGRESSIVE_CANDIDATES,1):
+    validation_smoke = None
+    plan_candidates = (CORRECTION_CANDIDATES if cfg['model'].get('residual_correction')
+                       else PROGRESSIVE_CANDIDATES)
+    for stage,candidates in enumerate(plan_candidates,1):
         with ThreadPoolExecutor(max_workers=4) as executor:
             screens = [executor.submit(trial,batch,mode,f's{stage}_eager_{i}',devices[i],stage=stage)
                        for i,(batch,mode) in enumerate(candidates)]
@@ -401,6 +417,7 @@ def progressive_preflight(cfg,scratch,devices,trial):
             _,row = result
             if row['validation_smoke'] is not None:
                 val_seconds = row['validation_smoke']['seconds']
+                validation_smoke = row['validation_smoke']
             if row['peak_reserved'] <= PEAK_LIMIT:
                 compiled.append(row)
                 if len(compiled)==2:
@@ -432,6 +449,7 @@ def progressive_preflight(cfg,scratch,devices,trial):
     serialized = yaml.safe_dump(selected,sort_keys=False).encode('utf-8')
     profile = dict(gate_job_id=os.environ['SLURM_JOB_ID'],formal_sha256=hashlib.sha256(serialized).hexdigest(),
                    stages=stage_reports,validation_seconds=val_seconds,validation_count=val_count,
+                   validation_smoke=validation_smoke,
                    projected_hours=(sum(stage['training_seconds'] for stage in stage_reports)+
                                     val_count*val_seconds)/3600)
     (scratch/'formal.yaml').write_bytes(serialized)

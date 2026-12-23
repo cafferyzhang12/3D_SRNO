@@ -307,7 +307,8 @@ def prepare_train_geometry(model, dataset, cfg, device, digest):
 
 
 @torch.no_grad()
-def validate(model, cases, cfg, context, directory, atlas=None, extractors=None, steps=None):
+def validate(model, cases, cfg, context, directory, atlas=None, extractors=None, steps=None,
+             *, predictor_factory=None):
     """Unchanged Hann inference, pooled SSE, equal slices, exact perceptual models."""
     from .mri_infer import _infer_case
     from .mri_perceptual import FeatureMoments, consume_case, frechet_distance, load_extractors
@@ -330,7 +331,7 @@ def validate(model, cases, cfg, context, directory, atlas=None, extractors=None,
                 folder = Path(temp)/'case'
                 _, row = _infer_case(case,folder,model,None,inference_cfg,context.device,
                     cfg['train']['validation_seed'],steps or cfg['sampling']['steps'],1,
-                    volume_predictor=predictor)
+                    volume_predictor=predictor_factory(case, predictor) if predictor_factory else predictor)
                 diagnostics = np.zeros(4, dtype=np.float64)
 
                 def observe(prediction, truth):
@@ -374,6 +375,29 @@ def validate(model, cases, cfg, context, directory, atlas=None, extractors=None,
     if sorted(r['case_id'] for r in records) != sorted(c.id for c in cases):
         raise RuntimeError('Incomplete or duplicated whole-case VAL coverage')
     return metrics, records
+
+
+@torch.no_grad()
+def midpoint_probe(model, low, high):
+    """Small TRAIN diagnostic. Freeze skip and LR, vary only the second predictor input."""
+    base = model.prepare_base(low)
+    condition = model.lr_encoder(low)
+    first, _ = model(model.zero_state(low, base), condition, 0., trusted_time=True)
+    midpoint = .5*first.float()
+    result = {}
+    for label, state in [('clean', midpoint), ('zero', torch.zeros_like(midpoint)),
+                         ('permuted', midpoint.roll(1, 0))]:
+        endpoint, features, delta = model.correct_endpoint(first, state, condition)
+        sr = model.decode_prediction(endpoint, base, condition, bridge_features=features)
+        if label == 'clean':
+            reference, reference_delta = sr, delta
+        else:
+            result[label + '_delta_rms'] = float((reference_delta-delta).square().mean().sqrt())
+            result[label + '_image_rms'] = float((reference-sr).square().mean().sqrt())
+        result[label + '_image_mse'] = float((sr-high).square().mean())
+    if not all(math.isfinite(v) for v in result.values()):
+        raise FloatingPointError('Nonfinite midpoint sensitivity')
+    return result
 
 
 def run(config, inventory=None, device='auto', resume=None, evaluate=False):
@@ -476,6 +500,7 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
         total_epochs = sum(stage['train']['epochs'] for stage in stages)
         total_updates = sum(stage['train']['epochs']*math.ceil(batches/stage['train'].get('accumulation_steps',1))
                             for stage,batches in zip(stages,stage_batches,strict=True))
+        five_percent = math.ceil(total_updates / 20)
         checkpoint_stage = old.get('stage', 1) if old else 1
         if old:
             if type(checkpoint_stage) is not int or not 1 <= checkpoint_stage <= len(stages):
@@ -591,7 +616,9 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                         sums.add_(measured)
                     batches += 1
                     report_batches += 1
-                    if (index==next_batch or (index+1)%settings.get('report_every_updates',32)==0) and context.is_main:
+                    milestone = (final and ema.updates == five_percent and
+                                 cfg['model'].get('residual_correction', False)) if isohat else False
+                    if (index==next_batch or (index+1)%settings.get('report_every_updates',32)==0 or milestone) and context.is_main:
                         loss_value = float(terms['loss'].detach())
                         report_end = time.perf_counter()
                         sample = {'epoch':epoch+1,'batch':index+1,'update':ema.updates,
@@ -607,11 +634,22 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                         if 'start_residual' in terms:
                             sample['start_residual']=float(terms['start_residual'].detach())
                             sample['start_residual_rms_ratio']=float(terms['start_residual_rms_ratio'].detach())
+                        if 'correction_loss' in terms:
+                            for key in ('correction_loss','progress_loss','correction_rms','endpoint_nmse_reduction',
+                                        'bridge_normalized_mse','bridge_raw_mse','bridge_texture_ssim',
+                                        'jet_endpoint_loss','jet_final_loss','bridge_scale','atlas_scale'):
+                                if key in terms:
+                                    sample[key] = float(terms[key].detach())
+                            if milestone:
+                                sample['train_midpoint_probe'] = midpoint_probe(
+                                    ema.model, batch['lr'][:4].to(context.device), batch['hr'][:4].to(context.device))
                         print(json.dumps(sample),flush=True)
                         report_start, report_batches = report_end, 0
                     interval = settings.get('save_every_updates',0)
-                    if final and interval and ema.updates % interval == 0:
+                    if milestone or (final and interval and ema.updates % interval == 0):
                         save_checkpoint(epoch,index+1,names,sums,batches)
+                        if milestone and context.is_main:
+                            print(json.dumps({'five_percent_checkpoint':ema.updates, 'total_updates':total_updates}),flush=True)
                 next_batch, progress = 0, None
                 metrics, records, eligible, improved = {}, None, None, False
                 one_step, one_step_records = None, None

@@ -45,6 +45,21 @@ def validate_config(cfg):
         if not math.isfinite(weight) or weight < 0:
             raise ValueError(f'Invalid {key}')
     if is_isohat(cfg):
+        correction = cfg['model'].get('residual_correction', False)
+        fraction = train.get('final_geometry_fraction', 0.)
+        if not 0 <= fraction <= 1 or (fraction and not cfg.get('atlas_weight', 0)):
+            raise ValueError('Final geometry needs a fraction in [0,1] and a TRAIN atlas')
+        for key in ('start_image_weight', 'correction_weight', 'progress_weight'):
+            weight = train.get(key, 0.)
+            if not math.isfinite(weight) or weight < 0:
+                raise ValueError(f'Invalid {key}')
+        if correction and (not train.get('bridge_weight') or sampling['steps'] != 2
+                           or sampling.get('online_geometry_start', 1.) != 1.):
+            raise ValueError('Residual correction requires a two-step bridge and terminal geometry')
+        if not correction and (train.get('correction_weight') or train.get('progress_weight')):
+            raise ValueError('Correction supervision requires a correction head')
+        if (correction or fraction or cfg.get('loss', {}).get('normalized_mse')) and not train.get('self_conditioned_bridge'):
+            raise ValueError('V4 supervision requires a self-conditioned bridge')
         for key in ('bridge_warmup_epochs', 'atlas_warmup_epochs'):
             value = train.get(key, 0)
             if type(value) is not int or value < 0:
@@ -125,6 +140,15 @@ class V2Objective(nn.Module):
         self.atlas_weight = cfg.get('atlas_weight', 0.)
         self.isohat = is_isohat(cfg)
         self.self_conditioned = self.isohat and train.get('self_conditioned_bridge', False)
+        self.correction = getattr(model, 'residual_correction', False)
+        self.start_image_weight = train.get('start_image_weight', 1.)
+        self.correction_weight = train.get('correction_weight', 0.)
+        self.progress_weight = train.get('progress_weight', 0.)
+        self.final_fraction = train.get('final_geometry_fraction', 0.)
+        self.use_nmse = bool(self.reconstruction.weights.get('normalized_mse'))
+        if self.use_nmse and (not self.self_conditioned or not model.use_band_whitening
+                              or model.state_codec != 'pixel_unshuffle'):
+            raise ValueError('Normalized MSE requires shared TRAIN pixel-residual statistics')
         self.start_residual_weight = train.get('start_residual_weight', 0.)
         self.sigma_train = train.get('sigma_train', 0.)
         self.bridge_noise_fraction = train.get('bridge_noise_fraction', .5)
@@ -161,17 +185,21 @@ class V2Objective(nn.Module):
         if split:
             state, time = self_conditioned_bridge_state(start[split:], sigma=self.sigma_train,
                 noise_fraction=self.bridge_noise_fraction, preserve_ll=model.state_codec == 'haar')
-            bridge, bridge_features = model(state, condition[split:], time,
-                                             predict_noise=False, trusted_time=True)
+            if self.correction:
+                bridge, bridge_features, delta = model.correct_endpoint(start[split:], state, condition[split:])
+            else:
+                bridge, bridge_features = model(state, condition[split:], time,
+                                                 predict_noise=False, trusted_time=True)
             endpoint = torch.cat((start[:split],bridge))
             features = torch.cat((start_features[:split],bridge_features))
         prediction = model.decode_prediction(endpoint, base, condition, bridge_features=features)
+        rec_args = {'residual_scale': model.state_std.flatten()[0]} if self.use_nmse else {}
         if split:
-            start_terms, bridge_terms = self.reconstruction(prediction, hr, split_at=split)
-            loss = start_terms.pop('loss') + self.bridge_scale*bridge_terms.pop('loss')
+            start_terms, bridge_terms = self.reconstruction(prediction, hr, split_at=split, **rec_args)
+            loss = self.start_image_weight*start_terms.pop('loss') + self.bridge_scale*bridge_terms.pop('loss')
         else:
-            start_terms = self.reconstruction(prediction, hr)
-            loss = start_terms.pop('loss')
+            start_terms = self.reconstruction(prediction, hr, **rec_args)
+            loss = self.start_image_weight*start_terms.pop('loss')
             bridge_terms = {key: loss.new_zeros(()) for key in start_terms}
         terms = {f'start_{key}': value for key, value in start_terms.items()}
         terms.update({f'bridge_{key}': value for key, value in bridge_terms.items()})
@@ -185,6 +213,25 @@ class V2Objective(nn.Module):
         loss = loss + self.start_residual_weight*residual
         terms.update(start_residual=residual, start_residual_rms_ratio=ratio,
                      bridge_scale=loss.new_tensor(self.bridge_scale), atlas_scale=loss.new_tensor(self.atlas_scale))
+        if self.correction:
+            # Evaluate improvement per patch on exactly the same held-fixed first
+            # prediction. The noisy midpoint never enters the residual target.
+            if split:
+                wanted = target[split:] - start_fp32[split:].detach()
+                error = delta - wanted
+                correction_loss = (error.square()+epsilon**2).sqrt().mean()-epsilon
+                reduction = (wanted.square()-error.square()).flatten(1).mean(1)
+                progress = (-reduction).relu().mean()
+                loss = loss + self.bridge_scale*(self.correction_weight*correction_loss +
+                                                 self.progress_weight*progress)
+                change = delta.detach().square().mean().sqrt()
+                improvement = reduction.detach().mean()
+            else:
+                # Keep DDP's fixed parameter set at zero curriculum weight.
+                loss = loss + sum(p.flatten()[0]*0 for p in model.correction.parameters())
+                correction_loss = progress = change = improvement = loss.new_zeros(())
+            terms.update(correction_loss=correction_loss, progress_loss=progress,
+                         correction_rms=change, endpoint_nmse_reduction=improvement)
 
         if self.atlas_weight:
             if self.atlas is None or case_ids is None:
@@ -192,6 +239,8 @@ class V2Objective(nn.Module):
             keys = ('jet_asym','jet_neighbor','jet_potential','router_kl','jet_query_sites')
             if self.atlas_potential_bound is not None:
                 keys += ('jet_potential_raw',)
+            if self.final_fraction:
+                keys += ('jet_endpoint_loss', 'jet_final_loss')
             terms.update({key: loss.new_zeros(()) for key in keys})
         if self.atlas_scale:
             with torch.autocast(lr.device.type, enabled=False):
@@ -199,6 +248,10 @@ class V2Objective(nn.Module):
                 # in TRAIN-whitened Haar HF units. Query the same endpoint,
                 # without rescinding part of the residual at an interior time.
                 options = {} if self.atlas_potential_bound is None else {'potential_bound': self.atlas_potential_bound}
+                if self.final_fraction:
+                    physical = prediction.float() - base.float()
+                    options.update(final_prediction=model.normalize_haar(model.atlas_codec.encode(physical)),
+                                   final_fraction=self.final_fraction)
                 geometry = self.atlas(model.to_atlas_coefficients(endpoint.float()),
                     model.to_atlas_coefficients(target), case_ids, lr_features=lr, reference=hr, **options)
             loss = loss + self.atlas_scale*geometry.pop('loss')
