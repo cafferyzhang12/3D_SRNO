@@ -14,7 +14,8 @@ from .mri_metrics import mean_xy_ssim
 
 DEFAULT_WEIGHTS = dict(charbonnier=1., ssim=.5, msssim=.1,
                        fft_log=.005, fft_complex=.02, local_std=.03, lpips=0., grad_l1=0.,
-                       normalized_mse=0., texture_ssim=0.)
+                       normalized_mse=0., texture_ssim=0., detail_nmse=0., texture_contrast=0.)
+_TEXTURE_MIN_VARIANCE = 1.e-4
 
 
 def _validate_pair(prediction, reference):
@@ -25,6 +26,17 @@ def _validate_pair(prediction, reference):
 
 def image_planes(value):
     return value.reshape(-1, 1, *value.shape[-2:])
+
+
+def _block_detail_mse(error, reduce):
+    """Per-pixel SSE after projecting out each 4x4 XY block's constant mode."""
+    h, w = error.shape[-2:]
+    if h % 4 or w % 4:
+        raise ValueError("detail_nmse requires XY sizes divisible by four")
+    blocks = error.reshape(*error.shape[:-2], h//4, 4, w//4, 4)
+    # Population variance = sum of the 15 orthonormal Haar detail energies / 16.
+    # Reduce the view directly to avoid a full Haar transform or a tiled DC image.
+    return reduce(blocks.var(dim=(-3, -1), correction=0))
 
 
 def local_moments(value, window=7):
@@ -94,15 +106,30 @@ def _texture_mask(y, mean, variance):
     rank = last.float()*.9
     lower, upper = rank.floor().long(), rank.ceil().long()
     threshold = top.gather(1, last-lower).lerp(top.gather(1, last-upper), rank-lower)
-    return foreground & (variance >= 1.e-4) & ((gradient < threshold[..., None]) | (gradient == 0))
+    return foreground & (variance >= _TEXTURE_MIN_VARIANCE) & ((gradient < threshold[..., None]) | (gradient == 0))
 
 
-def _texture_ssim_loss(score, mask, reduce):
+def _texture_reducer(mask, reduce):
     """Equal nonempty-slice weight within each separate reconstruction group."""
     counts = mask.sum((-2, -1))
-    valid = (counts > 0).to(score)
-    deficit = ((1-score)*mask).sum((-2, -1))/counts.clamp_min(1)
-    return reduce(deficit)/reduce(valid).clamp_min(1.e-8)
+    valid = reduce((counts > 0).float()).clamp_min(1.e-8)
+    counts = counts.clamp_min(1)
+
+    def texture_mean(value):
+        return reduce((value*mask).sum((-2, -1))/counts)/valid
+
+    return texture_mean
+
+
+def _texture_contrast_loss(moments, texture_mean):
+    """Penalize missing contrast along the HR texture direction only."""
+    # The shared pooling op also tracks the fixed HR variance. Detach it so
+    # backward needs only the denominator and the rectified deficit maps.
+    vy, cxy = moments[3].detach(), moments[4]
+    # For x = a*y + b, cxy = a*vy. A component orthogonal to the centered
+    # target cannot reduce this deficit. The floor is the ROI variance cutoff.
+    deficit = ((vy-cxy)/(vy.clamp_min(0)+_TEXTURE_MIN_VARIANCE)).relu()
+    return texture_mean(deficit.square())
 
 
 def fast_train_ssim(prediction, reference):
@@ -201,12 +228,15 @@ class ReconstructionLoss(nn.Module):
             p, r = prediction.float(), reference.float()
             zero = p.new_zeros(() if split_at is None else (2,))
             terms = {}
-            squared_error = (p-r).square() if self.weights["charbonnier"] or self.weights["normalized_mse"] else None
+            need_square = self.weights["charbonnier"] or self.weights["normalized_mse"]
+            need_error = need_square or self.weights["detail_nmse"] or self.weights["grad_l1"]
+            error = p-r if need_error else None
+            squared_error = error.square() if need_square else None
             terms["charbonnier"] = (reduce((squared_error+self.epsilon**2).sqrt())-self.epsilon
                                     if self.weights["charbonnier"] else zero)
-            if self.weights["normalized_mse"]:
+            if self.weights["normalized_mse"] or self.weights["detail_nmse"]:
                 if residual_scale is None:
-                    raise ValueError("normalized_mse requires a frozen TRAIN residual_scale")
+                    raise ValueError("Normalized losses require a frozen TRAIN residual_scale")
                 scale = torch.as_tensor(residual_scale, device=p.device, dtype=p.dtype).detach()
                 if scale.numel() != 1:
                     raise ValueError("residual_scale must be one shared TRAIN standard deviation")
@@ -216,19 +246,29 @@ class ReconstructionLoss(nn.Module):
                     torch._assert_async(valid_scale, "Invalid TRAIN residual_scale")
                 elif not valid_scale:
                     raise ValueError("residual_scale must be positive and finite")
-                mse = reduce(squared_error)
-                terms["normalized_mse"] = mse/(scale.square()+1.e-12)
+                variance = scale.square()+1.e-12
+                if self.weights["normalized_mse"]:
+                    mse = reduce(squared_error)
+                    terms["normalized_mse"] = mse/variance
+                if self.weights["detail_nmse"]:
+                    terms["detail_nmse"] = _block_detail_mse(error, reduce)/variance
             del squared_error
             if self.weights["grad_l1"]:
                 # Sobel is linear, so filtering the residual needs just one
                 # convolution for both images and both in-plane derivatives.
-                edge_error = F.conv2d(image_planes(p-r), self.sobel.to(p))
+                edge_error = F.conv2d(image_planes(error), self.sobel.to(p))
                 terms["grad_l1"] = reduce((edge_error.square()+self.epsilon**2).sqrt())-self.epsilon
+            del error
             terms.update(ssim=zero, msssim=zero, local_std=zero)
             structure_loss = bool(self.weights["ssim"] or self.weights["msssim"] or self.weights["texture_ssim"])
-            if structure_loss or self.weights["local_std"]:
+            texture_loss = bool(self.weights["texture_ssim"] or self.weights["texture_contrast"])
+            if structure_loss or texture_loss or self.weights["local_std"]:
                 x, y = image_planes(p), image_planes(r)
-                moments = _paired_moments(x, y, covariance=structure_loss)
+                moments = _paired_moments(x, y, covariance=structure_loss or texture_loss)
+                if texture_loss:
+                    texture_mean = _texture_reducer(_texture_mask(y, moments[1], moments[3]), reduce)
+                    if self.weights["texture_contrast"]:
+                        terms["texture_contrast"] = _texture_contrast_loss(moments, texture_mean)
                 if structure_loss:
                     components = _ssim_components(moments)
                     if self.weights["ssim"] or self.weights["texture_ssim"]:
@@ -236,8 +276,7 @@ class ReconstructionLoss(nn.Module):
                         if self.weights["ssim"]:
                             terms["ssim"] = 1-reduce(score)
                         if self.weights["texture_ssim"]:
-                            mask = _texture_mask(y, moments[1], moments[3])
-                            terms["texture_ssim"] = _texture_ssim_loss(score, mask, reduce)
+                            terms["texture_ssim"] = texture_mean(1-score)
                         del score
                     if self.weights["msssim"]:
                         terms["msssim"] = 1-_multiscale_ssim(x, y, components, reduce=reduce)

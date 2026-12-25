@@ -5,8 +5,8 @@ mri_v3_environment() {
     local root scratch
     root=$(realpath "$MRI_V3_PROJECT_ROOT")
     scratch=$(realpath "$MRI_V3_SCRATCH")
-    [[ "$scratch" == "$root/tmp/"* && "$MRI_V3_RUN_DIR" == "$root/runs/mri/"v[34]"/"* ]] || {
-        echo "Expected scratch under project tmp and outputs under runs/mri/v3 or v4" >&2; return 2;
+    [[ "$scratch" == "$root/tmp/"* && "$MRI_V3_RUN_DIR" == "$root/runs/mri/"v[345]"/"* ]] || {
+        echo "Expected scratch under project tmp and outputs under runs/mri/v3, v4 or v5" >&2; return 2;
     }
     export MRI_GPUS="${MRI_GPUS:-${SLURM_GPUS_ON_NODE:-4}}"
     # Keep multiprocessing's UNIX socket names below Linux's sockaddr_un limit.

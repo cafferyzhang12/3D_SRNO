@@ -77,9 +77,15 @@ class MidpointProbe:
             replacement = None
             if tiles is not None:
                 donor = torch.cat([next(tiles) for _ in range(len(lr))]).to(lr)
-                state = self.model.initial_state(donor,self.model.prepare_base(donor))
-                first, _ = self.model(state,self.model.lr_encoder(donor),0.,trusted_time=True)
-                replacement = .5*first.float()
+                base = self.model.prepare_base(donor)
+                state = self.model.initial_state(donor,base)
+                condition = self.model.lr_encoder(donor)
+                first, features = self.model(state,condition,0.,trusted_time=True)
+                if getattr(self.model, 'detail_bridge', False):
+                    first = self.model.refined_anchor(first,features,base,condition)
+                    replacement = self.model.correction_midpoint(first)
+                else:
+                    replacement = .5*first.float()
 
             def override(clean):
                 changed = torch.zeros_like(clean) if replacement is None else replacement

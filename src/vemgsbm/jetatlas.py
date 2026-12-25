@@ -400,6 +400,8 @@ class JetAtlasRegularizer(nn.Module):
         self.site_budget = int(settings.get('query_sites',128))
         if self.site_budget < 1:
             raise ValueError('Positive geometric site budget required')
+        if settings.get('estimator') == 'jetbridge_v38':
+            self.version = 5
 
     @classmethod
     @torch.no_grad()
@@ -407,6 +409,16 @@ class JetAtlasRegularizer(nn.Module):
         if split != 'train':
             raise ValueError('JetAtlas fitting accepts TRAIN only')
         settings = dict(settings or {})
+        estimator = settings.get('estimator')
+        if estimator is None:
+            atlas_type, fit_options = SCJetAtlas, {}
+        elif estimator == 'jetbridge_v38':
+            from .jetatlas_v5 import ProjectedJetAtlas, validate_settings
+            validate_settings(settings)
+            atlas_type = ProjectedJetAtlas
+            fit_options = dict(curvature_shrinkage_gamma=float(settings.get('curvature_shrinkage_gamma',1.)))
+        else:
+            raise ValueError(f'Unknown JetAtlas estimator {estimator!r}')
         aliases = dict(projection_dim='pca_dim',intrinsic='dim',query_sites='loss_sites_per_patch',
                        normal_weight='lambda_normal',tangent_weight='lambda_tangent')
         for canonical,alias in aliases.items():
@@ -436,10 +448,11 @@ class JetAtlasRegularizer(nn.Module):
         for fold in range(nfolds):
             mask = row_folds != fold
             pca = TrainPCA.fit(features[mask],dimensions)
-            atlas = SCJetAtlas.fit(pca(features[mask]),centers=int(settings.get('centers',512)),
+            atlas = atlas_type.fit(pca(features[mask]),centers=int(settings.get('centers',512)),
                 intrinsic=intrinsic,neighbors=int(settings.get('neighbors',256)),
                 normal_rank=int(settings.get('normal_rank',4)),blend_gamma=float(settings.get('blend_gamma',.5)),
-                seed=int(settings.get('seed',42))+fold,condition_limit=float(settings.get('condition_limit',1.e8)))
+                seed=int(settings.get('seed',42))+fold,condition_limit=float(settings.get('condition_limit',1.e8)),
+                **fit_options)
             router = SoftAtlasRouter(lr_dim,dimensions,atlas.chart_count,
                 hidden=int(settings.get('router_hidden',64)),top_m=int(settings.get('top_m',3))).to(features)
             pcas.append(pca); atlases.append(atlas); routers.append(router)
@@ -454,11 +467,20 @@ class JetAtlasRegularizer(nn.Module):
 
     @classmethod
     def from_payload(cls,payload):
-        if payload.get('version') != cls.version or payload.get('provenance',{}).get('split') != 'train':
-            raise ValueError('Expected a TRAIN-only JetAtlas v2 snapshot')
-        settings = dict(payload['settings'])
+        settings = dict(payload.get('settings',{}))
+        estimator = settings.get('estimator')
+        version = 5 if estimator == 'jetbridge_v38' else cls.version
+        if payload.get('version') != version or payload.get('provenance',{}).get('split') != 'train':
+            raise ValueError(f'Expected a TRAIN-only JetAtlas v{version} snapshot')
+        atlas_type = SCJetAtlas
+        if version == 5:
+            from .jetatlas_v5 import ProjectedJetAtlas, validate_payload
+            validate_payload(payload)
+            atlas_type = ProjectedJetAtlas
+        elif estimator is not None:
+            raise ValueError(f'Unknown JetAtlas estimator {estimator!r}')
         pcas=[TrainPCA(p['mean'],p['basis']) for p in payload['pcas']]
-        atlases=[SCJetAtlas(a) for a in payload['atlases']]
+        atlases=[atlas_type(a) for a in payload['atlases']]
         routers=[]
         for atlas,pca,state in zip(atlases,pcas,payload['routers']):
             lr_dim = int(settings.setdefault('lr_dim',state['network.0.weight'].shape[1]-pca.basis.shape[1]))
@@ -469,12 +491,17 @@ class JetAtlasRegularizer(nn.Module):
         return cls(pcas,atlases,routers,payload['folds'],settings,payload['provenance'])
 
     def diagnostics(self):
-        return dict(quadratic_support_fraction=float(torch.cat([a.supported for a in self.atlases]).float().mean()),
+        report = dict(quadratic_support_fraction=float(torch.cat([a.supported for a in self.atlases]).float().mean()),
             effective_neighbors=float(torch.cat([a.effective for a in self.atlases]).mean()),
             median_gcv_ridge=float(torch.cat([a.ridge for a in self.atlases]).median()),
             train_case_count=len(self.folds),folds=len(self.atlases),
             texture_neighbourhood='3x3 Haar HF = 12x12 HR',
             support_is_measured_not_guaranteed=True)
+        if self.version == 5:
+            report.update(estimator=self.settings['estimator'],
+                median_curvature_shrinkage=float(torch.cat([a.shrinkage for a in self.atlases]).median()),
+                median_normal_trace=float(torch.cat([a.normal_trace for a in self.atlases]).median()))
+        return report
 
     @staticmethod
     def _quantiles(values, mask, fractions):
@@ -590,6 +617,8 @@ class JetAtlasRegularizer(nn.Module):
             groups[self.folds[case]].append(index)
         readouts = pred_rows.shape[2]
         values = {key:prediction.new_zeros(readouts) for key in ('jet_asym','jet_neighbor','jet_potential','router_kl')}
+        if self.version == 5:
+            values.update(jet_secant=prediction.new_zeros(readouts),jet_confidence=prediction.new_zeros(readouts))
         if potential_bound is not None:
             values['jet_potential_raw'] = prediction.new_zeros(readouts)
         for fold,indices in enumerate(groups):
@@ -607,6 +636,8 @@ class JetAtlasRegularizer(nn.Module):
             float(self.settings.get('neighbor_weight',.1))*values['jet_neighbor']+
             float(self.settings.get('potential_weight',.01))*values['jet_potential']+
             float(self.settings.get('router_weight',.01))*values['router_kl'])
+        if self.version == 5:
+            values['loss'] = values['loss'] + float(self.settings.get('secant_weight',.25))*values['jet_secant']
         if final_prediction is not None:
             endpoint_loss,final_loss = values['loss'].unbind()
             values = {k:(1-final_fraction)*v[0]+final_fraction*v[1] for k,v in values.items()}
@@ -618,6 +649,8 @@ class JetAtlasRegularizer(nn.Module):
 
     def _forward_fold(self, fold, prediction, target, state, lr, valid, potential_bound=None):
         pca,atlas,router = self.pcas[fold],self.atlases[fold],self.routers[fold]
+        if self.version == 5:
+            return atlas.paired_loss(pca,router,prediction,target,state,lr,valid,self.settings,potential_bound)
         y = pca(target[:,:,0]).flatten(0,1)
         with torch.no_grad():
             teacher = atlas.distribution(y)

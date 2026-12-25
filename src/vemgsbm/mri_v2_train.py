@@ -382,15 +382,24 @@ def midpoint_probe(model, low, high):
     """Small TRAIN diagnostic. Freeze skip and LR, vary only the second predictor input."""
     base = model.prepare_base(low)
     condition = model.lr_encoder(low)
-    first, _ = model(model.zero_state(low, base), condition, 0., trusted_time=True)
-    midpoint = .5*first.float()
+    first, features = model(model.zero_state(low, base), condition, 0., trusted_time=True)
+    detail = getattr(model, 'detail_bridge', False)
+    if detail:
+        first = model.refined_anchor(first, features, base, condition)
+    midpoint = model.correction_midpoint(first)
     result = {}
+    if detail:
+        step1 = model.detail_readout(first, base)
+        result['first_image_mse'] = float((step1-high).square().mean())
     for label, state in [('clean', midpoint), ('zero', torch.zeros_like(midpoint)),
                          ('permuted', midpoint.roll(1, 0))]:
         endpoint, features, delta = model.correct_endpoint(first, state, condition)
-        sr = model.decode_prediction(endpoint, base, condition, bridge_features=features)
+        sr = (model.detail_readout(endpoint, base) if detail
+              else model.decode_prediction(endpoint, base, condition, bridge_features=features))
         if label == 'clean':
             reference, reference_delta = sr, delta
+            if detail:
+                result['max_cell_mean_change'] = float(model.codec.encode(sr-step1).mean(1).abs().amax())
         else:
             result[label + '_delta_rms'] = float((reference_delta-delta).square().mean().sqrt())
             result[label + '_image_rms'] = float((reference-sr).square().mean().sqrt())
@@ -398,6 +407,34 @@ def midpoint_probe(model, low, high):
     if not all(math.isfinite(v) for v in result.values()):
         raise FloatingPointError('Nonfinite midpoint sensitivity')
     return result
+
+
+def initialize_from_ema(model, cfg, digest):
+    """Load only compatible weights from a pinned, VAL-selected run. Refit the atlas."""
+    settings = cfg['train']
+    if not settings.get('initial_ema'):
+        return
+    path = project_path(settings['initial_ema'])
+    if fingerprint(path) != settings.get('initial_sha256'):
+        raise ValueError('Initial EMA checksum differs from the run configuration')
+    parent = load_checkpoint(path)
+    if (parent.get('format_version') != 6 or parent.get('manifest_sha256') != digest
+            or parent.get('evaluation_weights') != 'ema' or parent.get('next_batch', 0)
+            or 'test' in parent['config']['data'] or not model.detail_bridge
+            or parent['config']['base_interpolation'] != cfg['base_interpolation']):
+        raise ValueError('Incompatible initial EMA or different TRAIN/VAL cohort')
+    current = model.state_dict()
+    saved = parent['ema_model']
+    missing = {key for key in current if key.startswith('detail_lift.')}
+    if not missing or set(saved) != set(current)-missing:
+        raise ValueError('Only the new detail lift may be missing from the v4 EMA')
+    for key in ('state_std','state_mean','band_mean','band_std'):
+        if not torch.allclose(saved[key], current[key].cpu(), rtol=1.e-4, atol=1.e-6):
+            raise ValueError('Initial EMA TRAIN residual scales do not match the new fit')
+        saved[key] = current[key]
+    model.load_state_dict({**current, **saved}, strict=True)
+    print(json.dumps({'initial_ema_epoch':parent['epoch'], 'new_parameters':sorted(missing),
+                      'initial_sha256':settings['initial_sha256']}),flush=True)
 
 
 def run(config, inventory=None, device='auto', resume=None, evaluate=False):
@@ -477,6 +514,10 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
         if old:
             model.load_state_dict(old['model'])
             if atlas is not None: atlas.load_state_dict(old['jetatlas_state'])
+        elif settings.get('initial_ema'):
+            initialize_from_ema(model,cfg,digest)
+            # Match the probe's independent marginal noise streams across ranks.
+            torch.manual_seed(settings['seed']+context.rank)
         paired, features = load_extractors(project_path(cfg['perceptual']['weights_dir']),context.device)
         ema = ModelEMA(model,settings.get('ema_decay',.999),warmup=settings.get('ema_warmup',False))
         start, best, history = 0, None, []
@@ -637,7 +678,9 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                         if 'correction_loss' in terms:
                             for key in ('correction_loss','progress_loss','correction_rms','endpoint_nmse_reduction',
                                         'bridge_normalized_mse','bridge_raw_mse','bridge_texture_ssim',
-                                        'jet_endpoint_loss','jet_final_loss','bridge_scale','atlas_scale'):
+                                        'jet_endpoint_loss','jet_final_loss','bridge_scale','atlas_scale',
+                                        'bridge_detail_nmse','bridge_texture_contrast','pinned_drift',
+                                        'jet_secant','jet_confidence','dc_leakage'):
                                 if key in terms:
                                     sample[key] = float(terms[key].detach())
                             if milestone:

@@ -26,8 +26,8 @@ def _test_entry():
     return entry
 
 
-@pytest.fixture
-def study(tmp_path, monkeypatch):
+@pytest.fixture(params=[False,True], ids=['v4','v5'])
+def study(tmp_path, monkeypatch, request):
     # Real PNG decoding, model, tiling, metrics and cohort selection. Lightweight
     # perceptual features keep this independent of external pretrained weights.
     torch.manual_seed(7)
@@ -47,6 +47,7 @@ def study(tmp_path, monkeypatch):
     identity = [dict(split=split,id=case.id,fingerprint=case.fingerprint)
                 for split in ('train','val') for case in splits[split]]
     cfg = dict(mode='haar_bridge',model=dict(architecture='IsoHATBridge25D',residual_correction=True,
+                detail_bridge=request.param,
                 dim=8,groups=1,heads=2,window_size=4,bridge_width=8,refine_width=4),
                data={**{k:v for k,v in data.items() if k!='test'},'augment':True,'memmap_dir':'cache'},
                train=dict(validation_seed=7,seed=7,threads=1), evaluation={'patch_size':[2,16,16]},

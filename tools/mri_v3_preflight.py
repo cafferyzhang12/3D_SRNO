@@ -29,6 +29,10 @@ CORRECTION_CANDIDATES = (
     ((48, 4), (32, 2), (32, 4), (24, 4)),
     ((12, 2), (8, 2), (8, 3), (4, 4)),
 )
+DETAIL_CANDIDATES = (
+    ((48, 4), (32, 2), (32, 4), (24, 4)),
+    ((12, 3), (8, 2), (8, 4), (4, 4)),
+)
 STAGES = ('dataloader_h2d', 'lr_encoder', 'bridge_head', 'pixel_refinement',
           'reconstruction_loss', 'jetatlas_regularizer', 'backward', 'optimizer_and_ema_step')
 
@@ -138,6 +142,41 @@ def compare_shrinkage(model,atlas,cfg,lr):
     return values
 
 
+def fit_detail_bank(config, inventory, geometry):
+    """Run once in a short-lived worker on the allocated node, never in the controller."""
+    import torch
+    from vemgsbm.datasets import training_data
+    from vemgsbm.jetatlas import JetAtlasRegularizer
+    from vemgsbm.mri_v2 import make_model
+    from vemgsbm.mri_v2_train import (geometry_contract, initialize_from_ema,
+                                      prepare_train_geometry)
+    from vemgsbm.runtime import atomic_save, load_checkpoint, read_config, setup
+
+    if torch.cuda.device_count() != 4 or any('A800' not in torch.cuda.get_device_name(i) for i in range(4)):
+        raise RuntimeError('Detail fitting requires the four allocated A800s')
+    cfg = read_config(config)
+    device = setup(cfg['train']['seed'], 'cuda:0', cfg['train']['threads'])
+    train, _, digest, identity = training_data(cfg, inventory, return_base=False, fast_trusted=True)
+    if {row['split'] for row in identity} != {'train','val'}:
+        raise ValueError('Unexpected geometry inventory')
+    model = make_model(cfg).to(device)
+    cached = geometry.is_file()
+    bank = (load_checkpoint(geometry) if cached else
+            prepare_train_geometry(model, train, cfg, device, digest))
+    if bank['contract'] != geometry_contract(cfg,digest):
+        raise ValueError('Stale TRAIN geometry in this run')
+    model.set_band_statistics(bank['statistics'])
+    initialize_from_ema(model, cfg, digest)
+    atlas = JetAtlasRegularizer.from_payload(bank['jetatlas'])
+    summary = atlas.diagnostics()
+    if (atlas.version != 5 or summary['quadratic_support_fraction'] <= 0 or
+            summary['train_case_count'] != len(train.cases)):
+        raise RuntimeError(f'Insufficient TRAIN chart coverage: {summary}')
+    print(json.dumps({'detail_atlas':summary, 'cached':cached},allow_nan=False),flush=True)
+    if not cached:
+        atomic_save(bank, geometry)
+
+
 def rank_trial(args):
     import torch
     from torch.nn.parallel import DistributedDataParallel
@@ -148,7 +187,8 @@ def rank_trial(args):
     from vemgsbm.mri_perceptual import load_extractors
     from vemgsbm.mri_v2 import V2Objective, make_model
     from vemgsbm.mri_v2_train import (EpochPatchSampler, _compile_backbone, _cuda_convolution_layout,
-                                    _optimizer, geometry_contract, training_stage_config, validate)
+                                    _optimizer, geometry_contract, initialize_from_ema,
+                                    training_stage_config, validate)
     from vemgsbm.runtime import atomic_save, load_checkpoint, read_config, setup
     from vemgsbm.training_state import ModelEMA
 
@@ -168,6 +208,7 @@ def rank_trial(args):
         model = make_model(cfg).to(context.device).train()
         _cuda_convolution_layout(model)
         model.set_band_statistics(bank['statistics'])
+        initialize_from_ema(model,cfg,digest)
         atlas = JetAtlasRegularizer.from_payload(bank['jetatlas']).to(context.device)
         extractors = load_extractors(cfg['perceptual']['weights_dir'], context.device)
         objective = V2Objective(model, cfg, atlas)
@@ -189,6 +230,7 @@ def rank_trial(args):
         records, losses, gradients = [], [], []
         counters = None
         shrinkage_input = None
+        detail_input = None
         with ExitStack() as stack:
             if args.compiled:
                 _compile_backbone(model, settings, context, stack)
@@ -211,6 +253,8 @@ def rank_trial(args):
                           jetatlas=[p for p in atlas.parameters() if p.requires_grad])
             if model.residual_correction:
                 groups['correction'] = list(model.correction.parameters())
+            if model.detail_bridge:
+                groups['detail_lift'] = list(model.detail_lift.parameters())
             other = {id(p) for group in groups.values() for p in group}
             groups['bridge_head'] = [p for p in parameters if id(p) not in other]
             for index in range(steps + bool(tail_batch)):
@@ -243,6 +287,15 @@ def rank_trial(args):
                         raise FloatingPointError('Nonfinite correction supervision')
                     if not model.correction.weight.grad.norm() > 0:
                         raise RuntimeError('Inactive correction head')
+                    if model.detail_bridge:
+                        checks = {key:float(terms[key].detach()) for key in (
+                            'pinned_drift','bridge_detail_nmse','bridge_texture_contrast',
+                            'jet_confidence','jet_secant','dc_leakage','endpoint_nmse_reduction')}
+                        if (not all(math.isfinite(value) for value in checks.values())
+                                or checks['dc_leakage'] > 2.e-5 or checks['jet_confidence'] <= 0
+                                or checks['pinned_drift'] <= 0 or not model.detail_lift.mix.weight.grad.norm() > 0):
+                            raise RuntimeError(f'Invalid HF correction: {checks}')
+                        print(json.dumps({'rank':context.rank, 'detail_checks':checks}),flush=True)
                 if not timed and (index in {0, steps-1} or args.quality and index % 8 == 0):
                     gradients.append({name: float(torch.stack([p.grad.detach().float().norm()
                                          for p in group if p.grad is not None]).norm())
@@ -271,6 +324,8 @@ def rank_trial(args):
                     raise RuntimeError('Preflight did not exercise the expected short last batch')
                 if args.compiled and args.stage==2 and index==steps-1:
                     shrinkage_input = lr[:1].clone()
+                    if model.detail_bridge:
+                        detail_input = (lr[:2].clone(),hr[:2].clone(),batch['id'][:2])
                 del lr, hr, batch, terms
         peaks = dict(peak_allocated=torch.cuda.max_memory_allocated(), peak_reserved=torch.cuda.max_memory_reserved())
         graph_count = counters['stats']['unique_graphs'] if counters is not None else 0
@@ -283,6 +338,11 @@ def rank_trial(args):
         if shrinkage_input is not None:
             with torch.no_grad():
                 local['shrinkage']=compare_shrinkage(ema.model,atlas,cfg,shrinkage_input)
+        if detail_input is not None:
+            from vemgsbm.mri_v5 import curvature_probe
+            local['curvature_probe'] = curvature_probe(ema.model,atlas,cfg,*detail_input)
+            print(json.dumps({'rank':context.rank, 'curvature_probe':local['curvature_probe']},
+                             allow_nan=False),flush=True)
         ranks = [local]
         if context.is_distributed:
             ranks = [None]*context.world_size
@@ -313,10 +373,20 @@ def rank_trial(args):
 def preflight(args):
     scratch = args.scratch.resolve()
     cfg = prepare_config(args.config,args.inventory,scratch,args.run_dir.resolve(),
-                         args.weights.resolve(strict=True),args.geometry.resolve(strict=True))
+                         args.weights.resolve(strict=True),args.geometry.resolve())
     devices = os.environ.get('CUDA_VISIBLE_DEVICES','').split(',')
     if len(devices) != 4 or not all(devices):
         raise RuntimeError('Expected four Slurm CUDA devices')
+    if cfg['model'].get('detail_bridge'):
+        if args.geometry.resolve() != scratch/'train_geometry.pt':
+            raise ValueError('The new TRAIN fit belongs in the run scratch directory')
+        fit_config = scratch/'fit.yaml'
+        fit_config.write_text(yaml.safe_dump(cfg,sort_keys=False),encoding='utf-8')
+        subprocess.run([sys.executable,str(Path(__file__).resolve()),'--fit-detail',
+                        '--config',str(fit_config),'--inventory',str(scratch/'trainval_inventory.json.gz'),
+                        '--geometry',str(args.geometry.resolve())],check=True)
+    elif not args.geometry.is_file():
+        raise FileNotFoundError(args.geometry)
 
     def trial(batch, checkpoint, tag, device=None, quality=False, stage=1, measure_val=False):
         candidate = copy.deepcopy(cfg)
@@ -351,9 +421,14 @@ def preflight(args):
                 print(json.dumps(dict(trial=tag,result='oom')),flush=True)
                 return None
             raise RuntimeError(f'Preflight trial failed ({log})\n{details[-6000:]}')
-        if device is None and 'Grad strides do not match bucket view strides' in details:
+        stride_warning = device is None and 'Grad strides do not match bucket view strides' in details
+        if stride_warning and not cfg['model'].get('detail_bridge'):
             raise RuntimeError(f'DDP gradient stride warning ({log})')
         row = json.loads(output.read_text(encoding='utf-8'))
+        if cfg['model'].get('detail_bridge'):
+            # A stride conversion adds a copy. Its cost is included in the
+            # measured time, so keep the result and record the diagnostic.
+            row['gradient_stride_warning'] = stride_warning
         print(json.dumps({key:value for key,value in dict(trial=tag,**row).items() if key!='ranks'}),flush=True)
         return candidate,row
 
@@ -402,6 +477,8 @@ def progressive_preflight(cfg,scratch,devices,trial):
     validation_smoke = None
     plan_candidates = (CORRECTION_CANDIDATES if cfg['model'].get('residual_correction')
                        else PROGRESSIVE_CANDIDATES)
+    if cfg['model'].get('detail_bridge'):
+        plan_candidates = DETAIL_CANDIDATES
     for stage,candidates in enumerate(plan_candidates,1):
         with ThreadPoolExecutor(max_workers=4) as executor:
             screens = [executor.submit(trial,batch,mode,f's{stage}_eager_{i}',devices[i],stage=stage)
@@ -462,13 +539,15 @@ def main():
     parser.add_argument('--inventory',type=Path,required=True)
     for path in ('scratch','run-dir','weights','geometry','output'):
         parser.add_argument('--'+path,type=Path)
-    for flag in ('worker','compiled','quality','measure-val'):
+    for flag in ('worker','compiled','quality','measure-val','fit-detail'):
         parser.add_argument('--'+flag,action='store_true')
     parser.add_argument('--stage',type=int,choices=(1,2),default=1)
     args = parser.parse_args()
     if not os.environ.get('SLURM_JOB_ID'):
         parser.error('Use sbatch to allocate A800 GPUs')
-    if args.worker and args.output:
+    if args.fit_detail and args.geometry:
+        fit_detail_bank(args.config,args.inventory,args.geometry)
+    elif args.worker and args.output:
         rank_trial(args)
     elif not args.worker and all((args.scratch,args.run_dir,args.weights,args.geometry)):
         preflight(args)

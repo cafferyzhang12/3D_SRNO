@@ -49,7 +49,7 @@ def validate_config(cfg):
         fraction = train.get('final_geometry_fraction', 0.)
         if not 0 <= fraction <= 1 or (fraction and not cfg.get('atlas_weight', 0)):
             raise ValueError('Final geometry needs a fraction in [0,1] and a TRAIN atlas')
-        for key in ('start_image_weight', 'correction_weight', 'progress_weight'):
+        for key in ('start_image_weight', 'correction_weight', 'progress_weight', 'pinned_drift_weight'):
             weight = train.get(key, 0.)
             if not math.isfinite(weight) or weight < 0:
                 raise ValueError(f'Invalid {key}')
@@ -58,7 +58,17 @@ def validate_config(cfg):
             raise ValueError('Residual correction requires a two-step bridge and terminal geometry')
         if not correction and (train.get('correction_weight') or train.get('progress_weight')):
             raise ValueError('Correction supervision requires a correction head')
-        if (correction or fraction or cfg.get('loss', {}).get('normalized_mse')) and not train.get('self_conditioned_bridge'):
+        detail = cfg['model'].get('detail_bridge', False)
+        if detail and (not correction or train.get('bridge_warmup_epochs',0)
+                       or train.get('bridge_weight') != 1 or train.get('bridge_noise_fraction',0)):
+            raise ValueError('Detail bridge requires a clean, full-weight correction branch from step zero')
+        if detail and cfg.get('atlas_weight') and not fraction:
+            raise ValueError('Detail geometry requires two readouts and final supervision')
+        if train.get('pinned_drift_weight',0) and (
+                not detail or not train.get('sigma_train') or not 0 < train.get('pinned_fraction',.25) <= 1):
+            raise ValueError('Pinned drift requires a detail bridge, positive TRAIN diffusion and sample fraction')
+        scaled = any(cfg.get('loss', {}).get(k) for k in ('normalized_mse','detail_nmse'))
+        if (correction or fraction or scaled) and not train.get('self_conditioned_bridge'):
             raise ValueError('V4 supervision requires a self-conditioned bridge')
         for key in ('bridge_warmup_epochs', 'atlas_warmup_epochs'):
             value = train.get(key, 0)
@@ -145,7 +155,7 @@ class V2Objective(nn.Module):
         self.correction_weight = train.get('correction_weight', 0.)
         self.progress_weight = train.get('progress_weight', 0.)
         self.final_fraction = train.get('final_geometry_fraction', 0.)
-        self.use_nmse = bool(self.reconstruction.weights.get('normalized_mse'))
+        self.use_nmse = any(self.reconstruction.weights.get(k) for k in ('normalized_mse','detail_nmse'))
         if self.use_nmse and (not self.self_conditioned or not model.use_band_whitening
                               or model.state_codec != 'pixel_unshuffle'):
             raise ValueError('Normalized MSE requires shared TRAIN pixel-residual statistics')
@@ -326,6 +336,9 @@ class V2Objective(nn.Module):
         base = m.prepare_base(lr)
         condition = m.lr_encoder(lr)
         if self.self_conditioned:
+            if getattr(m, 'detail_bridge', False):
+                from .mri_v5 import detail_objective
+                return detail_objective(self, lr, hr, case_ids, base, condition)
             return self._self_conditioned_forward(lr, hr, case_ids, base, condition)
         if self.isohat:
             return self._isohat_forward(lr, hr, case_ids, base, condition)
