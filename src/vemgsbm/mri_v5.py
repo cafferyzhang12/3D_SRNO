@@ -33,7 +33,8 @@ def _controls(obj, anchor, condition, target):
     mid = m.correction_midpoint(anchor.detach())
     paired = train.get('pinned_drift_weight', 0.) > 0 and m.training
     if not paired:
-        _, _, delta = m.correct_endpoint(anchor, mid, condition)
+        raw, _ = m(mid,condition,.5,trusted_time=True,correction=True,projected=True)
+        delta = phase_detail(raw)
         return delta, delta.new_zeros(())
     n = max(1, int(len(mid)*train.get('pinned_fraction', .25)))
     t = torch.rand(n, device=mid.device)*.5 + .25
@@ -41,7 +42,7 @@ def _controls(obj, anchor, condition, target):
     # IsoHAT uses per-example normalization and attention. The two populations
     # share a kernel launch, never keys, values, or batch statistics.
     delta, _ = m(torch.cat((mid, state)), torch.cat((condition, condition[:n])),
-                 torch.cat((t.new_full((len(mid),), .5), t)), trusted_time=True, correction=True)
+                 torch.cat((t.new_full((len(mid),), .5), t)), trusted_time=True, correction=True, projected=True)
     delta, control = phase_detail(delta).split((len(mid), n))
     target_shift = phase_detail(target[:n]-anchor[:n].detach())
     drift_error = (control-target_shift)/(1.-t[:, None, None, None, None])
@@ -52,10 +53,10 @@ def _geometry(obj, start, end, target, lr, hr, case_ids):
     if obj.atlas is None or case_ids is None:
         raise ValueError('Detail geometry requires cross-fitted TRAIN charts')
     if obj.atlas_scale:
-        convert = obj.model.to_atlas_coefficients
         with torch.autocast(device_type=lr.device.type, enabled=False):
-            return obj.atlas(convert(start), convert(target), case_ids, lr_features=lr, reference=hr,
-                             final_prediction=convert(end), final_fraction=obj.final_fraction,
+            return obj.atlas(start, target, case_ids, lr_features=lr, reference=hr,
+                             phase_to_hf=obj.model.sparse_detail_rows,
+                             final_prediction=end, final_fraction=obj.final_fraction,
                              potential_bound=obj.atlas_potential_bound)
     keys = ['jet_asym','jet_neighbor','jet_potential','router_kl','jet_query_sites',
             'jet_endpoint_loss','jet_final_loss']
@@ -74,7 +75,9 @@ def detail_objective(obj, lr, hr, case_ids, base, condition):
     m = obj.model
     with torch.no_grad(), torch.autocast(lr.device.type, enabled=False):
         target = m.normalize_state(m.codec.encode(hr.float()-base.float()))
-    first, features = m(torch.zeros_like(target), condition, 0., trusted_time=True)
+    # Project the common LR condition once, including the auxiliary population.
+    condition = m.condition(condition)
+    first, features = m(torch.zeros_like(target), condition, 0., trusted_time=True, projected=True)
     anchor = m.refined_anchor(first, features, base, condition)
     delta, drift = _controls(obj, anchor, condition, target)
     # Let the final image supervise the first pass through an identity skip.

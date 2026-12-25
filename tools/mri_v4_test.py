@@ -78,7 +78,7 @@ def locked_cases(inventory, manifest, checkpoint):
     return selected, subset
 
 
-def run(checkpoint, inventory, manifest, output, device='auto'):
+def run(checkpoint, inventory, manifest, output, device='auto', *, main_only=False):
     context = initialize_distributed(device)
     try:
         checkpoint, inventory, manifest, output = map(project_path, (checkpoint, inventory, manifest, output))
@@ -110,7 +110,10 @@ def run(checkpoint, inventory, manifest, output, device='auto'):
                         subset=subset, split='test', online_atlas=False, test_reselection=False,
                         validation={key: ck['history'][-1][key] for key in ('psnr','ssim')})
         results = {}
-        for name, tta in (('offline', 'none'), ('offline_tta_x8', 'x8')):
+        variants = [('offline', 'none')]
+        if not main_only:
+            variants.append(('offline_tta_x8', 'x8'))
+        for name, tta in variants:
             folder = output/name
             context.main_call(lambda: folder.mkdir())
             metrics, records = validate(model, cases, {**cfg, 'tta_mode': tta}, context, folder,
@@ -137,4 +140,6 @@ if __name__ == '__main__':
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--device', default='auto')
+    parser.add_argument('--main-only', action='store_true',
+                        help='Evaluate only the offline two-step EMA from training best.pt without TTA.')
     run(**vars(parser.parse_args()))

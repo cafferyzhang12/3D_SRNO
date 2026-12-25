@@ -29,6 +29,9 @@ def validate_config(cfg):
     if train['selection_metric'] != 'ssim_soft_pareto':
         raise ValueError('v2 uses whole-VAL SSIM soft Pareto selection')
     sampling = cfg['sampling']
+    if train.get('main_only') and (train.get('val_first_epoch_compare_steps') or cfg.get('online_atlas')
+            or cfg.get('tta_mode','none') != 'none' or sampling.get('steps') != 2):
+        raise ValueError('Main-only evaluation requires a single offline two-step readout')
     if sampling.get('solver', 'heun') not in {'euler','heun'}:
         raise ValueError('Expected Euler or Heun solver')
     if sampling.get('sampler_type', 'ode') not in {'ode','sde'}:

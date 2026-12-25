@@ -145,6 +145,41 @@ def test_frozen_test_covers_offline_and_x8_without_reselection(study,monkeypatch
         assert record['metrics']['slice_count']==3
 
 
+def test_main_only_uses_training_best_once_without_tta(study, monkeypatch, tmp_path):
+    entry = _test_entry()
+    monkeypatch.setattr(entry, 'load_extractors', _extractors)
+    monkeypatch.setattr(entry, 'TEST_EXTENT', (1, 3, 768))
+    calls = []
+    validate = entry.validate
+
+    def capture(model, cases, cfg, *args, **kwargs):
+        calls.append((cfg['sampling']['steps'], cfg['online_atlas'], cfg['tta_mode']))
+        return validate(model, cases, cfg, *args, **kwargs)
+
+    monkeypatch.setattr(entry, 'validate', capture)
+    output = tmp_path/'test15'
+    best = tmp_path/'best.pt'
+    report = entry.run(best, tmp_path/'full.json.gz', tmp_path/'subset.json', output, 'cpu', main_only=True)
+    assert calls == [(2, False, 'none')]
+    assert list(report['results']) == ['offline']
+    assert report['weights'] == 'ema' and not report['test_reselection']
+    assert report['checkpoint_sha256'] == hashlib.sha256(best.read_bytes()).hexdigest()
+    assert (output/'offline'/'test.json').is_file() and not (output/'offline_tta_x8').exists()
+    assert json.loads((output/'test.json').read_text()) == report
+
+
+def test_three_rank_test_sharding_covers_all_84_cases_once():
+    entry = _test_entry()
+    cases = [SimpleNamespace(id=i, runs=((0, 140+i),)) for i in range(84)]
+    balanced, loads = entry._balance_cases(cases, 5, 3)
+    assert len(loads) == 3
+    assert sorted(case.id for case in balanced) == list(range(84))
+    for rank in range(3):
+        shard = balanced[rank::3]
+        assert len(shard) == 28
+        assert loads[rank] == sum(len(entry.tile_starts(140+case.id, 5, 2)) for case in shard)
+
+
 @pytest.mark.parametrize('n',[4,5])
 def test_test_sharding_preserves_distinct_cases_and_balances_z_tiles(n):
     cases = [SimpleNamespace(id=i,runs=((0,d),)) for i,d in enumerate([22,5,20,3,1][:n])]

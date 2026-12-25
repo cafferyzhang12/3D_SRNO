@@ -30,9 +30,15 @@ CORRECTION_CANDIDATES = (
     ((12, 2), (8, 2), (8, 3), (4, 4)),
 )
 DETAIL_CANDIDATES = (
-    ((48, 4), (32, 2), (32, 4), (24, 4)),
+    ((48, 4), (32, 3), (24, 4), (16, 4)),
     ((12, 3), (8, 2), (8, 4), (4, 4)),
 )
+
+
+def required_gpus(cfg):
+    return 3 if cfg['train'].get('main_only') else 4
+
+
 STAGES = ('dataloader_h2d', 'lr_encoder', 'bridge_head', 'pixel_refinement',
           'reconstruction_loss', 'jetatlas_regularizer', 'backward', 'optimizer_and_ema_step')
 
@@ -152,9 +158,10 @@ def fit_detail_bank(config, inventory, geometry):
                                       prepare_train_geometry)
     from vemgsbm.runtime import atomic_save, load_checkpoint, read_config, setup
 
-    if torch.cuda.device_count() != 4 or any('A800' not in torch.cuda.get_device_name(i) for i in range(4)):
-        raise RuntimeError('Detail fitting requires the four allocated A800s')
     cfg = read_config(config)
+    count = required_gpus(cfg)
+    if torch.cuda.device_count() != count or any('A800' not in torch.cuda.get_device_name(i) for i in range(count)):
+        raise RuntimeError(f'Detail fitting requires {count} allocated A800s')
     device = setup(cfg['train']['seed'], 'cuda:0', cfg['train']['threads'])
     train, _, digest, identity = training_data(cfg, inventory, return_base=False, fast_trusted=True)
     if {row['split'] for row in identity} != {'train','val'}:
@@ -194,11 +201,15 @@ def rank_trial(args):
 
     context = initialize_distributed('cuda', timeout_minutes=12)
     try:
-        if context.world_size != (4 if args.compiled else 1) or 'A800' not in torch.cuda.get_device_name(context.device):
-            raise ValueError('A800 rank allocation does not match the preflight mode')
         root_config = read_config(args.config)
+        expected = required_gpus(root_config) if args.compiled else 1
+        if context.world_size != expected or 'A800' not in torch.cuda.get_device_name(context.device):
+            raise ValueError('A800 rank allocation does not match the preflight mode')
         cfg = training_stage_config(root_config,args.stage) if 'stage2' in root_config['train'] else root_config
         settings = cfg['train']
+        main_only = settings.get('main_only', False)
+        if main_only and (args.quality or not args.compiled):
+            raise ValueError('Main model preflight only runs a distributed training smoke test')
         batch_size = settings['batch_size']
         setup(settings['seed'], str(context.device), settings['threads'] if args.compiled else 1)
         train, val, digest, _ = training_data(cfg, args.inventory, return_base=False, fast_trusted=True)
@@ -224,7 +235,7 @@ def rank_trial(args):
         torch.manual_seed(settings['seed'] + context.rank)
         iterator = iter(loader)
         timer = StageTimer(torch)
-        steps = 76 if args.quality else (14 if args.compiled else 4)
+        steps = 9 if main_only else 76 if args.quality else (14 if args.compiled else 4)
         tail_batch = sample.num_samples % batch_size if args.quality else 0
         warmup = 3 if args.compiled else 2
         records, losses, gradients = [], [], []
@@ -266,7 +277,7 @@ def rank_trial(args):
                 if index == steps:
                     sample.set_progress(0,sample.num_samples//batch_size,batch_size)
                     iterator = iter(loader)
-                timed = warmup <= index < warmup+10
+                timed = warmup <= index < (steps-1 if main_only else warmup+10)
                 timer.events = {} if timed else None
                 start = time.perf_counter()
                 batch = next(iterator)
@@ -322,7 +333,7 @@ def rank_trial(args):
                                           **losses[-1])), flush=True)
                 if index == steps and len(lr) != tail_batch:
                     raise RuntimeError('Preflight did not exercise the expected short last batch')
-                if args.compiled and args.stage==2 and index==steps-1:
+                if not main_only and args.compiled and args.stage==2 and index==steps-1:
                     shrinkage_input = lr[:1].clone()
                     if model.detail_bridge:
                         detail_input = (lr[:2].clone(),hr[:2].clone(),batch['id'][:2])
@@ -375,8 +386,8 @@ def preflight(args):
     cfg = prepare_config(args.config,args.inventory,scratch,args.run_dir.resolve(),
                          args.weights.resolve(strict=True),args.geometry.resolve())
     devices = os.environ.get('CUDA_VISIBLE_DEVICES','').split(',')
-    if len(devices) != 4 or not all(devices):
-        raise RuntimeError('Expected four Slurm CUDA devices')
+    if len(devices) != required_gpus(cfg) or not all(devices):
+        raise RuntimeError(f'Expected {required_gpus(cfg)} Slurm CUDA devices')
     if cfg['model'].get('detail_bridge'):
         if args.geometry.resolve() != scratch/'train_geometry.pt':
             raise ValueError('The new TRAIN fit belongs in the run scratch directory')
@@ -400,7 +411,7 @@ def preflight(args):
         command = [sys.executable]
         env = dict(os.environ)
         if device is None:
-            command.extend(('-m','torch.distributed.run','--standalone','--nproc-per-node=4'))
+            command.extend(('-m','torch.distributed.run','--standalone',f'--nproc-per-node={len(devices)}'))
         else:
             env['CUDA_VISIBLE_DEVICES'] = device
         command.extend((str(Path(__file__).resolve()),'--worker','--config',str(config),
@@ -472,6 +483,10 @@ def preflight(args):
 
 def progressive_preflight(cfg,scratch,devices,trial):
     selected = copy.deepcopy(cfg)
+    main_only = cfg['train'].get('main_only',False)
+    world = required_gpus(cfg)
+    if len(devices) != world:
+        raise ValueError('Preflight device count does not match the training profile')
     stage_reports = []
     val_seconds = None
     validation_smoke = None
@@ -480,10 +495,12 @@ def progressive_preflight(cfg,scratch,devices,trial):
     if cfg['model'].get('detail_bridge'):
         plan_candidates = DETAIL_CANDIDATES
     for stage,candidates in enumerate(plan_candidates,1):
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            screens = [executor.submit(trial,batch,mode,f's{stage}_eager_{i}',devices[i],stage=stage)
-                       for i,(batch,mode) in enumerate(candidates)]
-            eager = [row for f in screens if (row:=f.result()) is not None]
+        eager = []
+        if not main_only:
+            with ThreadPoolExecutor(max_workers=world) as executor:
+                screens = [executor.submit(trial,batch,mode,f's{stage}_eager_{i}',devices[i],stage=stage)
+                           for i,(batch,mode) in enumerate(candidates)]
+                eager = [row for f in screens if (row:=f.result()) is not None]
         # Some shapes only fit after compilation drops eager activations.
         # Probe the preferred large batches before the conservative fallbacks.
         compiled = []
@@ -497,10 +514,10 @@ def progressive_preflight(cfg,scratch,devices,trial):
                 validation_smoke = row['validation_smoke']
             if row['peak_reserved'] <= PEAK_LIMIT:
                 compiled.append(row)
-                if len(compiled)==2:
+                if main_only or len(compiled)==2:
                     break
         if not compiled:
-            raise RuntimeError(f'No compiled four-rank candidate completed stage {stage} under 68 GiB')
+            raise RuntimeError(f'No compiled {world}-rank candidate completed stage {stage} under 68 GiB')
         maximum = max(row['patches_per_second'] for row in compiled)
         in_target = [row for row in compiled if row['peak_reserved'] >= 60*GIB
                      and row['patches_per_second'] >= .98*maximum]
@@ -512,7 +529,9 @@ def progressive_preflight(cfg,scratch,devices,trial):
         else:
             plan = selected['train']['stage2']
             plan.update(batch_size=chosen['batch_size'],gradient_checkpointing=chosen['checkpointing'])
-        steps = math.ceil(plan['samples_per_epoch']/(4*chosen['batch_size'])) * plan['epochs']
+        if main_only and plan['samples_per_epoch'] % (world*chosen['batch_size']):
+            raise ValueError('Main model uses full batches to avoid tail recompilation')
+        steps = math.ceil(plan['samples_per_epoch']/(world*chosen['batch_size'])) * plan['epochs']
         stage_reports.append({**chosen,'training_steps':steps,'training_seconds':steps*chosen['wall_ms']/1000,
                               'eager_survivors':len(eager),
                               'candidates':[{k:row[k] for k in ('batch_size','checkpointing','wall_ms',
@@ -524,7 +543,8 @@ def progressive_preflight(cfg,scratch,devices,trial):
                     or epoch==selected['train']['epochs'] for epoch in range(1,selected['train']['epochs']+1))
     val_count += selected['train']['stage2']['epochs'] + bool(selected['train'].get('val_first_epoch_compare_steps'))
     serialized = yaml.safe_dump(selected,sort_keys=False).encode('utf-8')
-    profile = dict(gate_job_id=os.environ['SLURM_JOB_ID'],formal_sha256=hashlib.sha256(serialized).hexdigest(),
+    profile = dict(main_only=main_only,world_size=world,
+                   gate_job_id=os.environ['SLURM_JOB_ID'],formal_sha256=hashlib.sha256(serialized).hexdigest(),
                    stages=stage_reports,validation_seconds=val_seconds,validation_count=val_count,
                    validation_smoke=validation_smoke,
                    projected_hours=(sum(stage['training_seconds'] for stage in stage_reports)+

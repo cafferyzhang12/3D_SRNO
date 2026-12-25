@@ -505,6 +505,14 @@ class JetAtlasRegularizer(nn.Module):
 
     @staticmethod
     def _quantiles(values, mask, fractions):
+        if fractions == [.9]:
+            # The upper decile plus one interpolation neighbor suffices.
+            count = (mask.sum(-1,keepdim=True)-1).clamp_min(0)
+            k = min(values.shape[-1],(values.shape[-1]-1)//10+2)
+            high = values.masked_fill(~mask,0).topk(k,dim=-1).values
+            position = count.to(values) * .9
+            lower,upper = position.floor().long(),position.ceil().long()
+            return high.gather(-1,count-lower).lerp(high.gather(-1,count-upper),position-lower)
         # Gradients and energies are nonnegative, so masked values sort first.
         ordered = values.masked_fill(~mask,0).sort(dim=-1).values
         count = mask.sum(-1,keepdim=True)
@@ -556,10 +564,11 @@ class JetAtlasRegularizer(nn.Module):
         return (priorities+selected).topk(count,dim=-1).indices
 
     def forward(self,prediction,target,case_ids,lr_features=None,state=None,reference=None,*,
-                potential_bound=None,final_prediction=None,final_fraction=0.):
+                potential_bound=None,final_prediction=None,final_fraction=0.,phase_to_hf=None):
         """Supervise paired endpoint and post-refinement Haar residuals on shared sites.
 
-        All coefficient tensors use the fitted atlas units. The optional bridge
+        Coefficients use fitted atlas units unless phase_to_hf explicitly
+        converts sparse phase neighborhoods after HR site selection. The optional bridge
         state affects endpoint routing only. Each final prediction is routed
         using its own high frequencies. Both branches use the same HR teacher.
         """
@@ -577,10 +586,10 @@ class JetAtlasRegularizer(nn.Module):
                 None if lr_features is None else lr_features.float(),
                 None if state is None else state.float(),
                 None if reference is None else reference.float(),potential_bound,
-                final_prediction.float() if final_fraction else None, final_fraction)
+                final_prediction.float() if final_fraction else None, final_fraction,phase_to_hf)
 
     def _forward(self,prediction,target,case_ids,lr_features,state,reference,potential_bound,
-                 final_prediction,final_fraction):
+                 final_prediction,final_fraction,phase_to_hf=None):
         if prediction.shape != target.shape or not case_ids or len(case_ids) != len(prediction) or any(c not in self.folds for c in case_ids):
             raise ValueError('TRAIN geometry needs paired coefficients and known cross-fit case IDs')
         if prediction.ndim != 5 or prediction.shape[1] != 16:
@@ -592,19 +601,25 @@ class JetAtlasRegularizer(nn.Module):
         if potential_bound is not None and (not math.isfinite(potential_bound) or potential_bound <= 0):
             raise ValueError('Atlas potential bound must be positive and finite')
         lr_grid = _lr_grid(lr_features,self.lr_dim,prediction.shape[2:])
+        if phase_to_hf is not None and (reference is None or state is not None):
+            raise ValueError('Sparse phase conversion requires HR site selection and endpoint routing')
         sites = self._sample_sites(target.detach(),self.site_budget,reference)
         b,count = sites.shape
         h,w = prediction.shape[-2:]
         valid = torch.stack((sites.remainder(w)<w-1,sites.div(w,rounding_mode='floor').remainder(h)<h-1),-1)
         neighbors = sites[...,None] + valid*sites.new_tensor([1,w])
         locations = torch.cat((sites[...,None],neighbors),-1).reshape(b,-1)
-        pred_rows = _site_rows(prediction[:,1:],locations,1).reshape(b,count,3,135)
-        truth_rows = _site_rows(target.detach()[:,1:],locations,1).reshape_as(pred_rows)
+        def gather(volume):
+            rows = (_site_rows(volume[:,1:],locations,1) if phase_to_hf is None
+                    else phase_to_hf(_site_rows(volume,locations,1)))
+            return rows.reshape(b,count,3,135)
+        pred_rows = gather(prediction)
+        truth_rows = gather(target.detach())
         state_rows = pred_rows[:,:,0] if state is None else _site_rows(state[:,1:],sites,1)
         # Stack sparse neighborhoods only. The readout axis (one or two)
         # reuses the sampled indices, PCA teacher, chart fit and tangent frame.
         if final_prediction is not None:
-            final_rows = _site_rows(final_prediction[:,1:],locations,1).reshape_as(pred_rows)
+            final_rows = gather(final_prediction)
             pred_rows = torch.stack((pred_rows,final_rows),2)
             state_rows = torch.stack((state_rows,final_rows[:,:,0]),2)
         else:
@@ -621,13 +636,14 @@ class JetAtlasRegularizer(nn.Module):
             values.update(jet_secant=prediction.new_zeros(readouts),jet_confidence=prediction.new_zeros(readouts))
         if potential_bound is not None:
             values['jet_potential_raw'] = prediction.new_zeros(readouts)
-        for fold,indices in enumerate(groups):
-            if indices:
-                selected = torch.tensor(indices,device=prediction.device)
+        # Send one tiny permutation instead of synchronizing the host once per fold.
+        order = torch.tensor([index for group in groups for index in group],device=prediction.device)
+        for fold,selected in enumerate(order.split([len(group) for group in groups])):
+            if len(selected):
                 fold_values = self._forward_fold(fold,pred_rows[selected],truth_rows[selected],state_rows[selected],
                                                  lr_rows[selected],valid[selected],potential_bound)
                 for key,value in fold_values.items():
-                    values[key] = values[key]+value*(len(indices)/b)
+                    values[key] = values[key]+value*(len(selected)/b)
             else:
                 # DDP requires every rank's absent-fold router parameters in the graph.
                 values['router_kl'] = values['router_kl'] + sum(

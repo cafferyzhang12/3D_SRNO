@@ -15,7 +15,7 @@ gsbm_environment() {
     fi
     export PYTHONPATH="$PWD/src${NEURAL_ATLAS_SRC:+:$NEURAL_ATLAS_SRC}${PYTHONPATH:+:$PYTHONPATH}"
     export MRI_GPUS="${MRI_GPUS:-${SLURM_GPUS_ON_NODE:-4}}"
-    [[ "$MRI_GPUS" == 1 || "$MRI_GPUS" == 4 ]] || { echo "Expected one or four GPUs" >&2; return 2; }
+    [[ "$MRI_GPUS" =~ ^[134]$ ]] || { echo "Expected one, three or four GPUs" >&2; return 2; }
     export PYTHONUNBUFFERED=1
     export OMP_NUM_THREADS=4
     export MKL_NUM_THREADS=4

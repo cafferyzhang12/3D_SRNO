@@ -683,7 +683,7 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                                         'jet_secant','jet_confidence','dc_leakage'):
                                 if key in terms:
                                     sample[key] = float(terms[key].detach())
-                            if milestone:
+                            if milestone and not settings.get('main_only'):
                                 sample['train_midpoint_probe'] = midpoint_probe(
                                     ema.model, batch['lr'][:4].to(context.device), batch['hr'][:4].to(context.device))
                         print(json.dumps(sample),flush=True)

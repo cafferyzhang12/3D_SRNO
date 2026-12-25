@@ -132,16 +132,19 @@ class WindowAttention25D(nn.Module):
         # Padding instead of cyclic roll prevents distant image edges mixing.
         top,left = shift,shift
         bottom,right = (-(h+top))%size, (-(w+left))%size
-        planes = F.pad(planes,(left,right,top,bottom),mode="replicate")
+        if left or right or top or bottom:
+            planes = F.pad(planes,(left,right,top,bottom),mode="replicate")
         hp,wp = planes.shape[-2:]
         tokens = planes.reshape(b*z,c,hp//size,size,wp//size,size).permute(0,2,4,3,5,1)
         tokens = tokens.reshape(-1,size*size,c)
         qkv = self.qkv(self.norm(tokens)).reshape(-1,size*size,3,self.heads,c//self.heads)
         q,k,v = qkv.permute(2,0,3,1,4).unbind(0)
         attended = batched_attention(q,k,v).transpose(1,2).reshape_as(tokens)
-        attended = self.projection(attended).reshape(b*z,hp//size,wp//size,size,size,c)
-        attended = attended.permute(0,5,1,3,2,4).reshape(b*z,c,hp,wp)
-        attended = attended[...,top:top+h,left:left+w].reshape(b,z,c,h,w).permute(0,2,1,3,4)
+        attended = attended.reshape(b*z,hp//size,wp//size,size,size,c)
+        attended = attended.permute(0,1,3,2,4,5).reshape(b,z,hp,wp,c)
+        # The token-wise linear map commutes with cropping. Do not run
+        # projection or its backward pass on discarded shifted borders.
+        attended = self.projection(attended[:,:,top:top+h,left:left+w]).movedim(-1,1)
         return x+self.scale.to(attended)*attended
 
 
@@ -469,21 +472,22 @@ class OverlappingCrossAttention25D(nn.Module):
         b, c, z, h, w = x.shape
         size = self.window_size
         planes = x.permute(0, 2, 1, 3, 4).reshape(b*z, c, h, w)
-        planes = F.pad(planes, (0, (-w) % size, 0, (-h) % size), mode="replicate")
+        if h % size or w % size:
+            planes = F.pad(planes, (0, (-w) % size, 0, (-h) % size), mode="replicate")
         ny, nx = (value//size for value in planes.shape[-2:])
         query = planes.reshape(b*z, c, ny, size, nx, size).permute(0, 2, 4, 3, 5, 1)
         query = query.reshape(-1, size*size, c)
         step, margin = size//2, max(1, size//8)
         context_size = step + 2*margin
         context = F.avg_pool2d(planes, 2, 2)
+        # LayerNorm and KV are pointwise. Compute them once per pooled site,
+        # before overlapping windows duplicate the context and its gradients.
+        context = self.key_value(self.context_norm(context.movedim(1,-1))).movedim(-1,1)
         context = F.pad(context, (margin, margin, margin, margin), mode="replicate")
-        # Only context is subsampled. Unfold exposes a strided view and each
-        # query window reads across all four original window boundaries.
         context = context.unfold(2, context_size, step).unfold(3, context_size, step)
-        context = context.permute(0, 2, 3, 4, 5, 1).reshape(-1, context_size**2, c)
         heads = self.heads
         query = self.query(self.query_norm(query)).reshape(-1, size*size, heads, c//heads)
-        kv = self.key_value(self.context_norm(context)).reshape(-1, context_size**2, 2, heads, c//heads)
+        kv = context.permute(0, 2, 3, 4, 5, 1).reshape(-1, context_size**2, 2, heads, c//heads)
         key, value = kv.permute(2, 0, 3, 1, 4).unbind(0)
         attend = batched_attention(query.transpose(1, 2), key, value)
         attend = self.projection(attend.transpose(1, 2).reshape(-1, size*size, c))
@@ -745,6 +749,13 @@ class IsoHATBridge25D(nn.Module):
             basis = self.atlas_codec.basis.to(physical)
             return self.normalize_haar(torch.einsum("oc,bczyx->bozyx", basis, physical))
 
+    def sparse_detail_rows(self, rows):
+        """Whiten 3x3 neighborhoods of pixel phases in TRAIN Haar coordinates."""
+        b, count, _ = rows.shape
+        state = rows.reshape(b,count,16,1,9).transpose(1,2)
+        hf = self.to_atlas_coefficients(state)[:,1:]
+        return hf.transpose(1,2).reshape(b,count,135)
+
     def from_atlas_coefficients(self, coefficients):
         if self.state_codec == "haar":
             return coefficients
@@ -767,7 +778,7 @@ class IsoHATBridge25D(nn.Module):
         return self.zero_state(lr, base)
 
     def forward(self, state, condition, time, direction=0, bound=None, *, predict_noise=False,
-                trusted_time=False, correction=False):
+                trusted_time=False, correction=False, projected=False):
         if state.ndim != 5 or state.shape[1] != 16:
             raise ValueError("Expected B16ZYX bridge state")
         if predict_noise:
@@ -776,7 +787,7 @@ class IsoHATBridge25D(nn.Module):
              if trusted_time else batch_time(time,state))[:, None]
         embedding = self.time(torch.cat((t, t.square(), (math.pi*t).sin(), (math.pi*t).cos()), dim=1))
         gain, bias = embedding[:, :, None, None, None].chunk(2, dim=1)
-        anchor = self.condition(condition)
+        anchor = condition if projected else self.condition(condition)
         observed = self.state(state)
         if correction and self.detail_bridge:
             observed = observed + self.detail_lift(state)

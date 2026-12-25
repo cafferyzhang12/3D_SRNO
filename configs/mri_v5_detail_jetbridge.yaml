@@ -38,8 +38,9 @@ model:
   gradient_checkpointing: 4
   refinement_chunk: 8
 train:
-  epochs: 22
-  schedule_epochs: 22
+  main_only: true
+  epochs: 12
+  schedule_epochs: 12
   initial_ema: runs/mri/v4/iso4_938b3cf/multimode_val/checkpoint.pt
   initial_sha256: fd330ec6baa6a4a61aea33fd7155ea2068652fca7248645d0a5986f249cac893
   warmup_epochs: 1
@@ -49,7 +50,7 @@ train:
   accumulation_steps: 1
   train_samples: 1
   val_samples: 1
-  samples_per_epoch: 196608
+  samples_per_epoch: 147456
   val_samples_per_epoch: 256
   learning_rate: 0.00006
   min_lr_ratio: 0.02
@@ -77,14 +78,14 @@ train:
   bridge_weight: 1.0
   noise_weight: 0.0
   rollout_weight: 0.0
-  val_every_epochs: 2
+  val_every_epochs: 3
   val_first_epoch: true
-  val_first_epoch_compare_steps: true
+  val_first_epoch_compare_steps: false
   val_final_epochs: 0
   memmap_manifest_sha256: c0ed5359d16569ffd985dfcf97d710c73620ef07d846cccb8d8c71587d06c9ce
   stage2:
-    epochs: 8
-    samples_per_epoch: 49152
+    epochs: 6
+    samples_per_epoch: 36864
     patch_size: [5, 512, 512]
     batch_size: 12
     gradient_checkpointing: 3
@@ -120,7 +121,7 @@ sampling:
   solver: euler
   readout: endpoint
   temperature: 0.0
-  tile_batch: 1
+  tile_batch: 4
   sigma: 0.0
   inference_sigma: 0.0
   eb_tau: 0.3
@@ -138,7 +139,7 @@ jetatlas:
   curvature_shrinkage_gamma: 1.0
   secant_weight: 0.25
   complement_weight: 0.25
-  query_chunk: 512
+  query_chunk: 1536
   top_m: 3
   folds: 5
   centers: 512

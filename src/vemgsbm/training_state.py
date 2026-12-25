@@ -15,8 +15,12 @@ class ModelEMA:
     @torch.no_grad()
     def update(self, model):
         decay = min(self.decay, (1 + self.updates) / (10 + self.updates)) if self.warmup else self.decay
-        for target, value in zip(self.model.parameters(),model.parameters(),strict=True):
-            target.lerp_(value.detach(),1-decay)
+        pairs = list(zip(self.model.parameters(),model.parameters(),strict=True))
+        if pairs and pairs[0][0].is_cuda and hasattr(torch, '_foreach_lerp_'):
+            torch._foreach_lerp_([p for p,_ in pairs], [v.detach() for _,v in pairs], 1-decay)
+        else:
+            for target, value in pairs:
+                target.lerp_(value.detach(),1-decay)
         for target, value in zip(self.model.buffers(),model.buffers(),strict=True):
             target.copy_(value.detach())
         self.updates += 1

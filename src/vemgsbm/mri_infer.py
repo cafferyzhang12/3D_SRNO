@@ -46,7 +46,7 @@ def _read_lq(case, index):
     return plane
 
 
-def make_mri_tile(case, run, start, patch, scale, reader=None, with_native_lr=False):
+def make_mri_tile(case, run, start, patch, scale, reader=None, with_native_lr=False, *, native_only=False):
     """Build a zero-mask HR-grid tile solely from a contiguous run of real LR.
 
     A one-pixel LR halo preserves global align_corners=False bilinear values at
@@ -72,21 +72,24 @@ def make_mri_tile(case, run, start, patch, scale, reader=None, with_native_lr=Fa
     indices = range(run_start + z, min(run_start + z + dz, run_stop))
     planes = [reader(index)[y0:y1, x0:x1] for index in indices]
     lr = torch.from_numpy(np.stack(planes)).float()[:, None]
+    if with_native_lr or native_only:
+        if any(value % scale for value in (y, x, dy, dx)):
+            raise ValueError("Native LR tile boundaries must align with the LR grid")
+        ly, lx = y // scale - y0, x // scale - x0
+        native = lr[:, 0, ly:ly + dy // scale, lx:lx + dx // scale][None, None]
+        pad = (0, dx // scale - native.shape[-1], 0, dy // scale - native.shape[-2],
+               0, dz - native.shape[-3])
+        if any(pad):
+            native = functional.pad(native, pad, mode="replicate")
+        if native_only:
+            return native
     upsampled = functional.interpolate(lr, scale_factor=scale, mode="bilinear", align_corners=False)
     local_y, local_x = y - y0 * scale, x - x0 * scale
     upsampled = upsampled[:, 0, local_y:local_y + dy, local_x:local_x + dx][None, None]
     padding = (0, dx - upsampled.shape[-1], 0, dy - upsampled.shape[-2], 0, dz - upsampled.shape[-3])
     base = functional.pad(upsampled, padding, mode="replicate")
     result = (base, torch.zeros_like(base))
-    if not with_native_lr:
-        return result
-    if any(value % scale for value in (y, x, dy, dx)):
-        raise ValueError("Native LR tile boundaries must align with the LR grid")
-    ly, lx = y // scale - y0, x // scale - x0
-    native = lr[:, 0, ly:ly + dy // scale, lx:lx + dx // scale][None, None]
-    pad = (0, dx // scale - native.shape[-1], 0, dy // scale - native.shape[-2],
-           0, dz - native.shape[-3])
-    return (*result, functional.pad(native, pad, mode="replicate"))
+    return (*result, native) if with_native_lr else result
 
 
 def _psnr(mse):
@@ -245,14 +248,21 @@ def _infer_case(case, folder, model, geometry, config, device, seed, steps, samp
 
     def predict_tiles(run, starts, generator):
         while group := list(itertools.islice(starts, tile_batch)):
+            if volume_predictor is not None:
+                # Native models build their own base. Avoid constructing and
+                # transferring two unused HR volumes per tile.
+                low = torch.cat([make_mri_tile(case,run,start,patch,scale,reader=reader,native_only=True)
+                                 for start in group]).to(device)
+                predictions = volume_predictor(low, generator)
+                expected = (len(group),1,*patch)
+                if predictions.shape != expected:
+                    raise ValueError(f"Volumetric predictor produced {predictions.shape}, expected {expected}")
+                yield from zip(group,predictions[:,0].cpu().numpy(),strict=True)
+                continue
             inputs = [make_mri_tile(case, run, start, patch, scale, reader=reader,
                                     with_native_lr=native_input) for start in group]
             bases, masks, *native = [torch.cat(tensors).to(device) for tensors in zip(*inputs, strict=True)]
-            if volume_predictor is not None:
-                predictions = volume_predictor(native[0], generator)
-                if predictions.shape != bases.shape:
-                    raise ValueError(f"Volumetric predictor produced {predictions.shape}, expected {bases.shape}")
-            elif config.get("predictor") == "bilinear":
+            if config.get("predictor") == "bilinear":
                 predictions = bases
             else:
                 options = {}
