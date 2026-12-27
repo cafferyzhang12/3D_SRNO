@@ -11,7 +11,7 @@ from vemgsbm.infer import tile_starts
 from vemgsbm.mri_infer import checked_test_subset
 from vemgsbm.mri_inventory import load_inventory
 from vemgsbm.mri_perceptual import load_extractors
-from vemgsbm.mri_v2 import is_isohat
+from vemgsbm.mri_v2 import is_isohat, is_v6
 from vemgsbm.mri_v2_compare import verify_identity
 from vemgsbm.mri_v2_train import evaluation_config, validate
 from vemgsbm.runtime import atomic_save, build_models, fingerprint, load_checkpoint, project_path, setup
@@ -51,6 +51,12 @@ def _balance_cases(cases, depth, world_size):
 def locked_cases(inventory, manifest, checkpoint):
     """Verify TRAIN and VAL provenance before resolving the locked 84 TEST cases."""
     cfg = checkpoint['config']
+    if is_v6(cfg):
+        sampling = cfg['sampling']
+        if (cfg['train'].get('main_only') is not True or cfg.get('tta_mode', 'none') != 'none'
+                or sampling.get('solver', 'euler') != 'euler' or sampling.get('temperature', 0.)
+                or sampling.get('inference_sigma', 0.) or cfg.get('sigma_bridge', 0.)):
+            raise ValueError('V6 TEST requires a deterministic main-only checkpoint without TTA')
     if (checkpoint.get('format_version') != 6 or checkpoint.get('next_batch', 0)
             or checkpoint.get('evaluation_weights') != 'ema' or not is_isohat(cfg)
             or cfg.get('online_atlas') or cfg['sampling']['steps'] != 2
@@ -94,8 +100,11 @@ def run(checkpoint, inventory, manifest, output, device='auto', *, main_only=Fal
 
         digest = context.main_call(freeze, broadcast_result=True)
         ck = load_checkpoint(frozen)
-        cases, subset = context.main_call(lambda: locked_cases(inventory, manifest, ck), broadcast_result=True)
         cfg = ck['config']
+        v6 = is_v6(cfg)
+        if v6 and not main_only:
+            raise ValueError('V6 TEST requires --main-only')
+        cases, subset = context.main_call(lambda: locked_cases(inventory, manifest, ck), broadcast_result=True)
         patch = evaluation_config(cfg)['data']['patch_size']
         cases, loads = _balance_cases(cases,patch[0],context.world_size)
         case_order = {name:i for i,name in enumerate(subset['case_ids'])}
@@ -109,6 +118,10 @@ def run(checkpoint, inventory, manifest, output, device='auto', *, main_only=Fal
                         evaluation_patch_zyx=patch, z_tiles_by_rank=loads,
                         subset=subset, split='test', online_atlas=False, test_reselection=False,
                         validation={key: ck['history'][-1][key] for key in ('psnr','ssim')})
+        if v6:
+            identity.update(architecture=cfg['model']['architecture'], main_only=True,
+                            observation_operator='native LR vs. final 4x4 XY block mean in [0,1]')
+            identity['validation'].update({k:v for k,v in ck['history'][-1].items() if k.startswith('observation_')})
         results = {}
         variants = [('offline', 'none')]
         if not main_only:

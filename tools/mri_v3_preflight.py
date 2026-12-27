@@ -1,4 +1,4 @@
-"""Size and verify self-conditioned IsoHAT on real TRAIN data in Slurm."""
+"""Size and verify IsoHAT and geometric flow on real TRAIN data in Slurm."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -33,14 +33,27 @@ DETAIL_CANDIDATES = (
     ((48, 4), (32, 3), (24, 4), (16, 4)),
     ((12, 3), (8, 2), (8, 4), (4, 4)),
 )
+FLOW_FALLBACKS = (((32, 3), (24, 4), (16, 4)), ((8, 2), (6, 4), (4, 4)))
+FLOW_TERMS = ('loss', 'flow_matching', 'hf_nmse', 'mean_nmse', 'curvature_rms',
+              'velocity_rms', 'dc_violation', 'gate_mean', 'uncertainty_loss',
+              'start_residual_rms_ratio')
+
+
+def is_flow(cfg):
+    # The launch controller stays free of torch and CUDA imports.
+    return cfg['model'].get('architecture') == 'GeometricFlowSR25D'
 
 
 def required_gpus(cfg):
+    if is_flow(cfg) and (not cfg['train'].get('main_only') or 'stage2' not in cfg['train']):
+        raise ValueError('Geometric flow requires two-stage main-only training')
     return 3 if cfg['train'].get('main_only') else 4
 
 
 STAGES = ('dataloader_h2d', 'lr_encoder', 'bridge_head', 'pixel_refinement',
           'reconstruction_loss', 'jetatlas_regularizer', 'backward', 'optimizer_and_ema_step')
+FLOW_STAGES = ('dataloader_h2d', 'lr_encoder', 'bridge_head', 'pixel_refinement',
+               'reconstruction_loss', 'chart', 'flow', 'backward', 'optimizer_and_ema_step')
 
 
 def prepare_config(config, inventory, scratch, run_dir, weights, geometry):
@@ -63,9 +76,15 @@ def prepare_config(config, inventory, scratch, run_dir, weights, geometry):
             raise ValueError('TRAIN memmap manifest does not match the expected SHA-256')
         print(json.dumps({'memmap_manifest_sha256': expected_manifest, 'pairs': manifest['pair_count'],
                           'bytes': sum(manifest['sizes'].values())}), flush=True)
+    root = Path(os.environ['MRI_DATA_ROOT']).resolve(strict=True) if is_flow(cfg) else None
     for split in ('train', 'val'):
         if not all(Path(path).is_absolute() and Path(path).is_dir() for path in data[split].values()):
             raise ValueError(f'The inventory must identify accessible absolute {split} roots')
+        if root is not None:
+            for key in ('root_lq', 'root_hq'):
+                relative = Path(cfg['data'][split][key]).relative_to('data/MRI_SR')
+                if Path(data[split][key]).resolve() != (root / relative).resolve():
+                    raise ValueError(f'{split}.{key} inventory path differs from MRI_DATA_ROOT/{relative}')
     cfg.update(data=data, run_dir=str(run_dir))
     cfg['perceptual']['weights_dir'] = str(weights)
     cfg['train']['geometry_cache'] = str(geometry)
@@ -148,11 +167,45 @@ def compare_shrinkage(model,atlas,cfg,lr):
     return values
 
 
-def fit_detail_bank(config, inventory, geometry):
+def flow_bank_diagnostics(bank, case_count):
+    summary = bank['diagnostics']
+    if (bank['jetatlas'] is not None or summary['train_case_count'] != case_count
+            or not 0 <= summary['observation']['tolerance'] < math.inf):
+        raise ValueError(f'Invalid TRAIN geometric flow statistics: {summary}')
+    return summary
+
+
+def flow_measurements(terms, *, final):
+    import torch
+
+    values = torch.stack([value.detach().reshape(()) for value in terms.values()]).float().tolist()
+    checks = dict(zip(terms, values, strict=True))
+    if (not all(math.isfinite(value) for value in values)
+            or not 0 <= checks['dc_violation'] <= 2.e-5
+            or final and min(checks['curvature_rms'], checks['velocity_rms']) <= 0):
+        raise RuntimeError(f'Invalid geometric flow supervision: {checks}')
+    return {key: checks[key] for key in FLOW_TERMS}
+
+
+def gradient_norms(groups, *, flow, final):
+    import torch
+
+    norms = {}
+    for name, group in groups.items():
+        grads = [p.grad.detach().float().norm() for p in group if p.grad is not None]
+        if flow and len(grads) != sum(p.requires_grad for p in group):
+            raise RuntimeError(f'Missing trainable parameter gradients in {name}')
+        norms[name] = float(torch.stack(grads).norm()) if grads else 0.
+    if flow and (not all(math.isfinite(value) for value in norms.values())
+                 or final and min(norms[key] for key in ('chart', 'flow', 'refinement')) <= 0):
+        raise RuntimeError(f'Invalid geometric flow gradients: {norms}')
+    return norms
+
+
+def fit_train_bank(config, inventory, geometry):
     """Run once in a short-lived worker on the allocated node, never in the controller."""
     import torch
     from vemgsbm.datasets import training_data
-    from vemgsbm.jetatlas import JetAtlasRegularizer
     from vemgsbm.mri_v2 import make_model
     from vemgsbm.mri_v2_train import (geometry_contract, initialize_from_ema,
                                       prepare_train_geometry)
@@ -161,7 +214,7 @@ def fit_detail_bank(config, inventory, geometry):
     cfg = read_config(config)
     count = required_gpus(cfg)
     if torch.cuda.device_count() != count or any('A800' not in torch.cuda.get_device_name(i) for i in range(count)):
-        raise RuntimeError(f'Detail fitting requires {count} allocated A800s')
+        raise RuntimeError(f'TRAIN geometry fitting requires {count} allocated A800s')
     device = setup(cfg['train']['seed'], 'cuda:0', cfg['train']['threads'])
     train, _, digest, identity = training_data(cfg, inventory, return_base=False, fast_trusted=True)
     if {row['split'] for row in identity} != {'train','val'}:
@@ -174,12 +227,17 @@ def fit_detail_bank(config, inventory, geometry):
         raise ValueError('Stale TRAIN geometry in this run')
     model.set_band_statistics(bank['statistics'])
     initialize_from_ema(model, cfg, digest)
-    atlas = JetAtlasRegularizer.from_payload(bank['jetatlas'])
-    summary = atlas.diagnostics()
-    if (atlas.version != 5 or summary['quadratic_support_fraction'] <= 0 or
-            summary['train_case_count'] != len(train.cases)):
-        raise RuntimeError(f'Insufficient TRAIN chart coverage: {summary}')
-    print(json.dumps({'detail_atlas':summary, 'cached':cached},allow_nan=False),flush=True)
+    if is_flow(cfg):
+        summary = flow_bank_diagnostics(bank, len(train.cases))
+        print(json.dumps({'flow_statistics':summary, 'cached':cached},allow_nan=False),flush=True)
+    else:
+        from vemgsbm.jetatlas import JetAtlasRegularizer
+        atlas = JetAtlasRegularizer.from_payload(bank['jetatlas'])
+        summary = atlas.diagnostics()
+        if (atlas.version != 5 or summary['quadratic_support_fraction'] <= 0 or
+                summary['train_case_count'] != len(train.cases)):
+            raise RuntimeError(f'Insufficient TRAIN chart coverage: {summary}')
+        print(json.dumps({'detail_atlas':summary, 'cached':cached},allow_nan=False),flush=True)
     if not cached:
         atomic_save(bank, geometry)
 
@@ -190,11 +248,10 @@ def rank_trial(args):
     from torch.utils.data import DataLoader
     from vemgsbm.datasets import training_data
     from vemgsbm.distributed import initialize_distributed
-    from vemgsbm.jetatlas import JetAtlasRegularizer
     from vemgsbm.mri_perceptual import load_extractors
     from vemgsbm.mri_v2 import V2Objective, make_model
     from vemgsbm.mri_v2_train import (EpochPatchSampler, _compile_backbone, _cuda_convolution_layout,
-                                    _optimizer, geometry_contract, initialize_from_ema,
+                                    _optimizer, _optimizer_groups, geometry_contract, initialize_from_ema,
                                     training_stage_config, validate)
     from vemgsbm.runtime import atomic_save, load_checkpoint, read_config, setup
     from vemgsbm.training_state import ModelEMA
@@ -207,6 +264,8 @@ def rank_trial(args):
             raise ValueError('A800 rank allocation does not match the preflight mode')
         cfg = training_stage_config(root_config,args.stage) if 'stage2' in root_config['train'] else root_config
         settings = cfg['train']
+        flow = is_flow(cfg)
+        stage_names = FLOW_STAGES if flow else STAGES
         main_only = settings.get('main_only', False)
         if main_only and (args.quality or not args.compiled):
             raise ValueError('Main model preflight only runs a distributed training smoke test')
@@ -220,13 +279,18 @@ def rank_trial(args):
         _cuda_convolution_layout(model)
         model.set_band_statistics(bank['statistics'])
         initialize_from_ema(model,cfg,digest)
-        atlas = JetAtlasRegularizer.from_payload(bank['jetatlas']).to(context.device)
+        if flow:
+            flow_bank_diagnostics(bank, len(train.cases))
+            atlas = None
+        else:
+            from vemgsbm.jetatlas import JetAtlasRegularizer
+            atlas = JetAtlasRegularizer.from_payload(bank['jetatlas']).to(context.device)
         extractors = load_extractors(cfg['perceptual']['weights_dir'], context.device)
         objective = V2Objective(model, cfg, atlas)
         if objective.has_unused_parameters:
-            raise RuntimeError('The formal self-conditioned objective must use all trainable parameters')
+            raise RuntimeError('The formal objective must use all trainable parameters')
         parameters = [parameter for parameter in objective.parameters() if parameter.requires_grad]
-        optimizer = _optimizer(parameters, settings, context.device)
+        optimizer = _optimizer(_optimizer_groups(parameters, settings, model), settings, context.device)
         ema = ModelEMA(model, settings['ema_decay'], warmup=settings['ema_warmup'])
 
         sample = EpochPatchSampler(train, context.world_size, context.rank, seed=settings['seed'])
@@ -253,26 +317,31 @@ def rank_trial(args):
                     broadcast_buffers=False, gradient_as_bucket_view=True, find_unused_parameters=False)
             else:
                 wrapped = objective
-            for module, method, name in (
-                (model.lr_encoder,'forward','lr_encoder'), (model,'forward','bridge_head'),
-                (model,'decode_prediction','pixel_refinement'),
-                (objective.reconstruction,'forward','reconstruction_loss'),
-                (atlas,'forward','jetatlas_regularizer'),
-            ):
-                timer.wrap(module, method, name, stack)
-            groups = dict(lr_encoder=list(model.lr_encoder.parameters()), refinement=list(model.refinement.parameters()),
-                          jetatlas=[p for p in atlas.parameters() if p.requires_grad])
-            if model.residual_correction:
-                groups['correction'] = list(model.correction.parameters())
-            if model.detail_bridge:
-                groups['detail_lift'] = list(model.detail_lift.parameters())
+            timer.wrap(model.lr_encoder, 'forward', 'lr_encoder', stack)
+            timer.wrap(model, 'forward', 'bridge_head', stack)
+            timer.wrap(objective.reconstruction, 'forward', 'reconstruction_loss', stack)
+            groups = dict(lr_encoder=list(model.lr_encoder.parameters()), refinement=list(model.refinement.parameters()))
+            if flow:
+                timer.wrap(model.refinement, 'forward', 'pixel_refinement', stack)
+                for name in ('chart', 'flow'):
+                    module = getattr(model, name)
+                    timer.wrap(module, 'forward', name, stack)
+                    groups[name] = list(module.parameters())
+            else:
+                timer.wrap(model, 'decode_prediction', 'pixel_refinement', stack)
+                timer.wrap(atlas, 'forward', 'jetatlas_regularizer', stack)
+                groups['jetatlas'] = [p for p in atlas.parameters() if p.requires_grad]
+                if model.residual_correction:
+                    groups['correction'] = list(model.correction.parameters())
+                if model.detail_bridge:
+                    groups['detail_lift'] = list(model.detail_lift.parameters())
             other = {id(p) for group in groups.values() for p in group}
             groups['bridge_head'] = [p for p in parameters if id(p) not in other]
             for index in range(steps + bool(tail_batch)):
                 # The first update checks DDP at zero curriculum weight. Later
                 # measurements use the fully active training graph and peak LR.
                 objective.set_epoch(5. if index or args.stage==2 else 0.)
-                if index == warmup:
+                if index == warmup and not flow:
                     torch.cuda.reset_peak_memory_stats(context.device)
                 if index == steps:
                     sample.set_progress(0,sample.num_samples//batch_size,batch_size)
@@ -287,11 +356,13 @@ def rank_trial(args):
                     hr = batch['hr'].to(context.device, non_blocking=True)
                 with torch.autocast('cuda', dtype=torch.bfloat16):
                     terms = wrapped(lr, hr, batch['id'])
-                if not torch.isfinite(terms['loss']):
+                if flow:
+                    flow_values = flow_measurements(terms, final=index == steps-1)
+                elif not torch.isfinite(terms['loss']):
                     raise FloatingPointError('Nonfinite preflight loss')
                 with timer.mark('backward'):
                     terms['loss'].backward()
-                if model.residual_correction and index == steps-1:
+                if not flow and model.residual_correction and index == steps-1:
                     required = ('jet_final_loss', 'jet_endpoint_loss', 'correction_loss',
                                 'bridge_normalized_mse', 'bridge_texture_ssim')
                     if not torch.stack([terms[k].detach() for k in required]).isfinite().all():
@@ -308,9 +379,7 @@ def rank_trial(args):
                             raise RuntimeError(f'Invalid HF correction: {checks}')
                         print(json.dumps({'rank':context.rank, 'detail_checks':checks}),flush=True)
                 if not timed and (index in {0, steps-1} or args.quality and index % 8 == 0):
-                    gradients.append({name: float(torch.stack([p.grad.detach().float().norm()
-                                         for p in group if p.grad is not None]).norm())
-                                      for name,group in groups.items()})
+                    gradients.append(gradient_norms(groups, flow=flow, final=index == steps-1))
                 with timer.mark('optimizer_and_ema_step'):
                     grad = torch.nn.utils.clip_grad_norm_(parameters, settings['clip_grad_norm'], error_if_nonfinite=True)
                     optimizer.step()
@@ -318,12 +387,15 @@ def rank_trial(args):
                     ema.update(model)
                 torch.cuda.synchronize(context.device)
                 elapsed = (time.perf_counter()-start)*1000
-                loss = float(terms['loss'].detach())
-                potential = float(terms['jet_potential'].detach())
-                if not math.isfinite(potential):
-                    raise FloatingPointError('Nonfinite JetAtlas potential')
-                losses.append(dict(loss=loss, jet_potential=potential, norm=float(grad),
-                                   residual_rms_ratio=float(terms['start_residual_rms_ratio'].detach())))
+                if flow:
+                    losses.append(dict(**flow_values, norm=float(grad)))
+                else:
+                    loss = float(terms['loss'].detach())
+                    potential = float(terms['jet_potential'].detach())
+                    if not math.isfinite(potential):
+                        raise FloatingPointError('Nonfinite JetAtlas potential')
+                    losses.append(dict(loss=loss, jet_potential=potential, norm=float(grad),
+                                       residual_rms_ratio=float(terms['start_residual_rms_ratio'].detach())))
                 if timed:
                     row = timer.read()
                     row.update(dataloader_h2d=loader_ms+row['h2d'], loader_ms=loader_ms, wall_ms=elapsed)
@@ -342,7 +414,7 @@ def rank_trial(args):
         graph_count = counters['stats']['unique_graphs'] if counters is not None else 0
         if args.compiled and not graph_count:
             raise RuntimeError('No compiled graph executed')
-        stages = {key: statistics.mean(row.get(key,0.) for row in records) for key in (*STAGES,'loader_ms','h2d')}
+        stages = {key: statistics.mean(row.get(key,0.) for row in records) for key in (*stage_names,'loader_ms','h2d')}
         local = dict(rank=context.rank, **peaks, timings=stages,
                      wall_ms=statistics.mean(row['wall_ms'] for row in records),
                      gradients=gradients, losses=losses, compiled_graphs=graph_count)
@@ -354,17 +426,22 @@ def rank_trial(args):
             local['curvature_probe'] = curvature_probe(ema.model,atlas,cfg,*detail_input)
             print(json.dumps({'rank':context.rank, 'curvature_probe':local['curvature_probe']},
                              allow_nan=False),flush=True)
+        scratch = os.environ['GSBM_SCRATCH_DIR']
+        paired = validation_pair(ema.model, val.all_cases, cfg, context, scratch) if args.quality else None
+        smoke = None
+        # Skip VAL when even one worker already exceeded the budget. Include
+        # the peak during validation in the accepted flow trial's reservation.
+        if args.measure_val and (not flow or not context.sum([peaks['peak_reserved'] > PEAK_LIMIT])[0]):
+            start = time.perf_counter()
+            metrics, _ = validate(ema.model,val.all_cases,cfg,context,scratch,atlas,extractors)
+            smoke = {**metrics,'seconds':time.perf_counter()-start}
+            if flow:
+                local.update(peak_reserved=torch.cuda.max_memory_reserved(),
+                             peak_allocated=torch.cuda.max_memory_allocated())
         ranks = [local]
         if context.is_distributed:
             ranks = [None]*context.world_size
             torch.distributed.all_gather_object(ranks,local)
-        scratch = os.environ['GSBM_SCRATCH_DIR']
-        paired = validation_pair(ema.model, val.all_cases, cfg, context, scratch) if args.quality else None
-        smoke = None
-        if args.measure_val:
-            start = time.perf_counter()
-            metrics, _ = validate(ema.model,val.all_cases,cfg,context,scratch,atlas,extractors)
-            smoke = {**metrics,'seconds':time.perf_counter()-start}
         wall_ms = max(row['wall_ms'] for row in ranks)
         result = dict(batch_size=batch_size, checkpointing=cfg['model']['gradient_checkpointing'], ranks=ranks,
                       peak_allocated=max(row['peak_allocated'] for row in ranks),
@@ -374,7 +451,9 @@ def rank_trial(args):
                       validation=paired, validation_smoke=smoke, stage=args.stage,
                       patch_size=settings.get('patch_size',cfg['data']['patch_size']),
                       stage_mean_ms={key:statistics.mean(row['timings'][key] for row in ranks)
-                                                        for key in STAGES})
+                                                        for key in stage_names})
+        if flow and args.stage == 1:
+            result['flow_diagnostics'] = bank['diagnostics']
         context.main_call(lambda: atomic_save(result, args.output, json_file=True))
         del extractors
     finally:
@@ -388,12 +467,15 @@ def preflight(args):
     devices = os.environ.get('CUDA_VISIBLE_DEVICES','').split(',')
     if len(devices) != required_gpus(cfg) or not all(devices):
         raise RuntimeError(f'Expected {required_gpus(cfg)} Slurm CUDA devices')
-    if cfg['model'].get('detail_bridge'):
+    local_fit = is_flow(cfg) or cfg['model'].get('detail_bridge')
+    if local_fit:
         if args.geometry.resolve() != scratch/'train_geometry.pt':
             raise ValueError('The new TRAIN fit belongs in the run scratch directory')
+        if is_flow(cfg) and not Path(cfg['train']['initial_ema']).is_file():
+            raise FileNotFoundError(cfg['train']['initial_ema'])
         fit_config = scratch/'fit.yaml'
         fit_config.write_text(yaml.safe_dump(cfg,sort_keys=False),encoding='utf-8')
-        subprocess.run([sys.executable,str(Path(__file__).resolve()),'--fit-detail',
+        subprocess.run([sys.executable,str(Path(__file__).resolve()),'--fit-geometry',
                         '--config',str(fit_config),'--inventory',str(scratch/'trainval_inventory.json.gz'),
                         '--geometry',str(args.geometry.resolve())],check=True)
     elif not args.geometry.is_file():
@@ -433,10 +515,10 @@ def preflight(args):
                 return None
             raise RuntimeError(f'Preflight trial failed ({log})\n{details[-6000:]}')
         stride_warning = device is None and 'Grad strides do not match bucket view strides' in details
-        if stride_warning and not cfg['model'].get('detail_bridge'):
+        if stride_warning and not local_fit:
             raise RuntimeError(f'DDP gradient stride warning ({log})')
         row = json.loads(output.read_text(encoding='utf-8'))
-        if cfg['model'].get('detail_bridge'):
+        if local_fit:
             # A stride conversion adds a copy. Its cost is included in the
             # measured time, so keep the result and record the diagnostic.
             row['gradient_stride_warning'] = stride_warning
@@ -483,6 +565,7 @@ def preflight(args):
 
 def progressive_preflight(cfg,scratch,devices,trial):
     selected = copy.deepcopy(cfg)
+    flow = is_flow(cfg)
     main_only = cfg['train'].get('main_only',False)
     world = required_gpus(cfg)
     if len(devices) != world:
@@ -494,6 +577,12 @@ def progressive_preflight(cfg,scratch,devices,trial):
                        else PROGRESSIVE_CANDIDATES)
     if cfg['model'].get('detail_bridge'):
         plan_candidates = DETAIL_CANDIDATES
+    if flow:
+        train, second = cfg['train'], cfg['train']['stage2']
+        preferred = ((train['batch_size'], cfg['model']['gradient_checkpointing']),
+                     (second['batch_size'], second['gradient_checkpointing']))
+        plan_candidates = [[first, *(p for p in smaller if p[0] < first[0])]
+                           for first, smaller in zip(preferred, FLOW_FALLBACKS, strict=True)]
     for stage,candidates in enumerate(plan_candidates,1):
         eager = []
         if not main_only:
@@ -509,6 +598,8 @@ def progressive_preflight(cfg,scratch,devices,trial):
             if result is None:
                 continue
             _,row = result
+            if flow and row['peak_reserved'] > PEAK_LIMIT:
+                continue
             if row['validation_smoke'] is not None:
                 val_seconds = row['validation_smoke']['seconds']
                 validation_smoke = row['validation_smoke']
@@ -518,6 +609,8 @@ def progressive_preflight(cfg,scratch,devices,trial):
                     break
         if not compiled:
             raise RuntimeError(f'No compiled {world}-rank candidate completed stage {stage} under 68 GiB')
+        if flow and stage == 1 and not validation_smoke:
+            raise RuntimeError('Geometric flow requires whole-VAL smoke on the selected first stage')
         maximum = max(row['patches_per_second'] for row in compiled)
         in_target = [row for row in compiled if row['peak_reserved'] >= 60*GIB
                      and row['patches_per_second'] >= .98*maximum]
@@ -549,6 +642,8 @@ def progressive_preflight(cfg,scratch,devices,trial):
                    validation_smoke=validation_smoke,
                    projected_hours=(sum(stage['training_seconds'] for stage in stage_reports)+
                                     val_count*val_seconds)/3600)
+    if flow:
+        profile['architecture'] = cfg['model']['architecture']
     (scratch/'formal.yaml').write_bytes(serialized)
     (scratch/'selected.json').write_text(json.dumps(profile,indent=2),encoding='utf-8')
 
@@ -559,14 +654,15 @@ def main():
     parser.add_argument('--inventory',type=Path,required=True)
     for path in ('scratch','run-dir','weights','geometry','output'):
         parser.add_argument('--'+path,type=Path)
-    for flag in ('worker','compiled','quality','measure-val','fit-detail'):
+    parser.add_argument('--fit-geometry','--fit-detail',action='store_true')
+    for flag in ('worker','compiled','quality','measure-val'):
         parser.add_argument('--'+flag,action='store_true')
     parser.add_argument('--stage',type=int,choices=(1,2),default=1)
     args = parser.parse_args()
     if not os.environ.get('SLURM_JOB_ID'):
         parser.error('Use sbatch to allocate A800 GPUs')
-    if args.fit_detail and args.geometry:
-        fit_detail_bank(args.config,args.inventory,args.geometry)
+    if args.fit_geometry and args.geometry:
+        fit_train_bank(args.config,args.inventory,args.geometry)
     elif args.worker and args.output:
         rank_trial(args)
     elif not args.worker and all((args.scratch,args.run_dir,args.weights,args.geometry)):

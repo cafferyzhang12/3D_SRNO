@@ -1,0 +1,131 @@
+mode: haar_bridge
+predict_target: x1
+data:
+  kind: paired_mri_png
+  degradation: paired_xy
+  scale: 4
+  patch_size: [7, 256, 256]
+  augment: true
+  memmap_dir: tmp/mri_memmap_cache
+  channel_policy: identical_rgb_to_gray
+  scan_workers: 4
+  train:
+    root_lq: data/MRI_SR/train/LQ/X4_png
+    root_hq: data/MRI_SR/train/HQ_png
+  val:
+    root_lq: data/MRI_SR/val_small/LQ/X4_png
+    root_hq: data/MRI_SR/val_small/HQ_png
+base_interpolation: bicubic
+sigma_0: 0.0
+sigma_bridge: 0.0
+frequency_split: true
+use_band_whitening: true
+model:
+  architecture: GeometricFlowSR25D
+  dim: 128
+  groups: 6
+  heads: 4
+  window_size: 16
+  window_sizes: [8, 16, 8, 16, 8, 16]
+  use_overlap: [false, true, false, true, false, true]
+  tangent_dim: 6
+  flow_width: 48
+  source_std: 0.18
+  bridge_width: 96
+  bridge_blocks: 2
+  bridge_window_size: 8
+  state_codec: pixel_unshuffle
+  refine_width: 24
+  gradient_checkpointing: 3
+  refinement_chunk: 8
+train:
+  main_only: true
+  epochs: 12
+  schedule_epochs: 12
+  initial_ema: runs/mri/v4/iso4_938b3cf/multimode_val/checkpoint.pt
+  initial_sha256: fd330ec6baa6a4a61aea33fd7155ea2068652fca7248645d0a5986f249cac893
+  warmup_epochs: 1
+  batch_size: 32
+  accumulation_steps: 1
+  train_samples: 1
+  val_samples: 1
+  samples_per_epoch: 147456
+  val_samples_per_epoch: 256
+  learning_rate: 0.00004
+  flow_lr_multiplier: 3.0
+  min_lr_ratio: 0.02
+  workers: 6
+  threads: 4
+  seed: 42
+  validation_seed: 42
+  clip_grad_norm: 2.0
+  ema_decay: 0.999
+  ema_warmup: true
+  amp_dtype: bfloat16
+  compile: true
+  compile_lr_encoder: true
+  val_every_epochs: 3
+  val_first_epoch: true
+  val_first_epoch_compare_steps: false
+  val_final_epochs: 0
+  memmap_manifest_sha256: c0ed5359d16569ffd985dfcf97d710c73620ef07d846cccb8d8c71587d06c9ce
+  stage2:
+    epochs: 6
+    samples_per_epoch: 36864
+    patch_size: [5, 512, 512]
+    batch_size: 8
+    gradient_checkpointing: 2
+    refinement_chunk: 4
+    learning_rate: 0.00002
+    loss:
+      charbonnier: 1.0
+      ssim: 1.0
+      msssim: 0.2
+      grad_l1: 0.15
+      fft_complex: 0.01
+  save_every_updates: 500
+  report_every_updates: 32
+  selection_metric: ssim_soft_pareto
+  baseline_psnr: 32.647599
+  psnr_tolerance: 0.0
+loss:
+  normalized_mse: 0.10
+  texture_ssim: 0.18
+  charbonnier: 1.0
+  ssim: 0.85
+  msssim: 0.15
+  grad_l1: 0.1
+  fft_complex: 0.01
+  fft_log: 0.0
+  local_std: 0.0
+  lpips: 0.0
+sampling:
+  steps: 2
+  sampler_type: ode
+  solver: euler
+  readout: endpoint
+  temperature: 0.0
+  tile_batch: 4
+  sigma: 0.0
+  inference_sigma: 0.0
+path:
+  sigma: 0.0
+evaluation:
+  patch_size: [5, 512, 512]
+perceptual:
+  weights_dir: cache/perceptual/torch
+  batch_size: 8
+geometry:
+  calibration_cases: 128
+  sites_per_case: 64
+flow_loss:
+  flow_matching: 0.035
+  uncertainty_loss: 0.03
+  hf_nmse: 0.02
+  coarse_nmse: 0.015
+  mean_nmse: 0.20
+  midpoint_nmse: 0.015
+atlas_weight: 0.0
+online_atlas: false
+inference_variant: endpoint_safe
+run_dir: runs/mri/v6/geometric_flow

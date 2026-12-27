@@ -6,11 +6,15 @@ from torch import nn
 
 
 def is_v2(cfg):
-    return cfg.get('model', {}).get('architecture') in ('HybridWaveletNAFNet25D', 'IsoHATBridge25D')
+    return is_isohat(cfg) or cfg.get('model', {}).get('architecture') == 'HybridWaveletNAFNet25D'
+
+
+def is_v6(cfg):
+    return cfg.get('model', {}).get('architecture') == 'GeometricFlowSR25D'
 
 
 def is_isohat(cfg):
-    return cfg.get('model', {}).get('architecture') == 'IsoHATBridge25D'
+    return is_v6(cfg) or cfg.get('model', {}).get('architecture') == 'IsoHATBridge25D'
 
 
 def validate_config(cfg):
@@ -48,6 +52,9 @@ def validate_config(cfg):
         if not math.isfinite(weight) or weight < 0:
             raise ValueError(f'Invalid {key}')
     if is_isohat(cfg):
+        if is_v6(cfg):
+            from .mri_v6 import validate_flow
+            validate_flow(cfg)
         correction = cfg['model'].get('residual_correction', False)
         fraction = train.get('final_geometry_fraction', 0.)
         if not 0 <= fraction <= 1 or (fraction and not cfg.get('atlas_weight', 0)):
@@ -71,7 +78,7 @@ def validate_config(cfg):
                 not detail or not train.get('sigma_train') or not 0 < train.get('pinned_fraction',.25) <= 1):
             raise ValueError('Pinned drift requires a detail bridge, positive TRAIN diffusion and sample fraction')
         scaled = any(cfg.get('loss', {}).get(k) for k in ('normalized_mse','detail_nmse'))
-        if (correction or fraction or scaled) and not train.get('self_conditioned_bridge'):
+        if (correction or fraction or scaled) and not (train.get('self_conditioned_bridge') or is_v6(cfg)):
             raise ValueError('V4 supervision requires a self-conditioned bridge')
         for key in ('bridge_warmup_epochs', 'atlas_warmup_epochs'):
             value = train.get(key, 0)
@@ -113,7 +120,10 @@ def make_model(cfg):
     model = dict(cfg['model'])
     architecture = model.pop('architecture')
     sampling = cfg['sampling']
-    if architecture == 'IsoHATBridge25D':
+    if is_v6(cfg):
+        from .mri_v6 import GeometricFlowSR25D
+        model_type = GeometricFlowSR25D
+    elif architecture == 'IsoHATBridge25D':
         model_type = hybrid.IsoHATBridge25D
     else:
         model_type = hybrid.HybridWaveletNAFNet25D
@@ -159,7 +169,7 @@ class V2Objective(nn.Module):
         self.progress_weight = train.get('progress_weight', 0.)
         self.final_fraction = train.get('final_geometry_fraction', 0.)
         self.use_nmse = any(self.reconstruction.weights.get(k) for k in ('normalized_mse','detail_nmse'))
-        if self.use_nmse and (not self.self_conditioned or not model.use_band_whitening
+        if self.use_nmse and (not (self.self_conditioned or is_v6(cfg)) or not model.use_band_whitening
                               or model.state_codec != 'pixel_unshuffle'):
             raise ValueError('Normalized MSE requires shared TRAIN pixel-residual statistics')
         self.start_residual_weight = train.get('start_residual_weight', 0.)
@@ -338,6 +348,9 @@ class V2Objective(nn.Module):
         m = self.model
         base = m.prepare_base(lr)
         condition = m.lr_encoder(lr)
+        if is_v6(self.cfg):
+            from .mri_v6 import flow_objective
+            return flow_objective(self, lr, hr, base, condition)
         if self.self_conditioned:
             if getattr(m, 'detail_bridge', False):
                 from .mri_v5 import detail_objective

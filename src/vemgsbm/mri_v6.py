@@ -1,0 +1,333 @@
+"""MRI XY ×4 conditional flow in a moving second-order Haar chart."""
+from dataclasses import dataclass
+import math
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from .hybrid import IsoHATBridge25D
+from .observation_v6 import ObservationV6
+
+
+def validate_flow(cfg):
+    model, train = cfg['model'], cfg['train']
+    if (train.get('main_only') is not True or cfg['sampling'].get('solver') != 'euler'
+            or cfg['sampling']['steps'] != 2 or train.get('self_conditioned_bridge')
+            or cfg.get('atlas_weight') or cfg.get('jetatlas') or model.get('detail_bridge')
+            or model.get('residual_correction') or train.get('bridge_weight')
+            or not cfg.get('use_band_whitening', True) or model.get('state_codec') != 'pixel_unshuffle'):
+        raise ValueError('Geometric flow needs a single two-step Euler readout and a whitened phase prior')
+    geometry = cfg.get('geometry', {})
+    for key, minimum in [('calibration_cases', 2), ('sites_per_case', 1)]:
+        if type(geometry.get(key)) is not int or geometry[key] < minimum:
+            raise ValueError(f'Invalid geometry.{key}')
+    losses = cfg.get('flow_loss', {})
+    if set(losses) != {'flow_matching', 'hf_nmse', 'coarse_nmse', 'mean_nmse',
+                       'midpoint_nmse', 'uncertainty_loss'} or any(
+                           not math.isfinite(w) or w <= 0 for w in losses.values()):
+        raise ValueError('Expected positive geometric flow loss weights')
+
+
+@torch.no_grad()
+def fit_frame(rows, stats, dim, seed):
+    """Global orthonormal reference and normal quadratic initializer on TRAIN only."""
+    from .jetatlas_v5 import _regress
+
+    if stats['identity']['split'] != 'train' or rows.ndim != 2 or rows.shape[1] != 15:
+        raise ValueError('Expected TRAIN rows of 15 physical Haar details')
+    q = (rows.double() - stats['mean'][1:]) / (stats['state_std'][0] + 1.e-6)
+    if len(q) < (dim+1)*(dim+2)//2+1 or not torch.isfinite(q).all():
+        raise ValueError('Insufficient finite TRAIN rows for a quadratic chart')
+    spectrum, frame = torch.linalg.eigh(q.T @ q / len(q))
+    frame = frame.flip(1)
+    # Fix the PCA polarity for reproducible initialization across eigensolvers.
+    frame *= frame[frame.abs().argmax(0), torch.arange(15)].sign()
+    indices = torch.randperm(len(q), generator=torch.Generator().manual_seed(seed))[:49152]
+    coords = q[indices] @ frame
+    weights = q.new_full((len(coords),), 1 / len(coords))
+    fit = _regress(coords[:, :dim], coords[:, dim:], weights, 15-dim, 15)
+    # Use only the quadratic jet. The local conditional origin and rotations
+    # replace the intercept and first derivative. Limit cold-start displacement.
+    form = fit[3].T
+    form = form * (.08 / form.norm().clamp_min(.08))
+    report = dict(sites=len(q), regression_sites=len(coords), ridge=float(fit[9]),
+                  tangent_energy=float(spectrum[-dim:].sum()/spectrum.sum().clamp_min(1.e-12)),
+                  form_norm=float(form.norm()))
+    return dict(frame=frame.float(), form=form.float()), report
+
+
+def _linear(x, matrix):
+    return F.linear(x.movedim(1, -1), matrix).movedim(-1, 1)
+
+
+def _head(width, n):
+    head = nn.Conv3d(width, n, 1)
+    nn.init.normal_(head.weight, std=.001)
+    nn.init.zeros_(head.bias)
+    return head
+
+
+@dataclass
+class LocalGeometry:
+    context: torch.Tensor
+    origin: torch.Tensor
+    rotations: tuple
+    gain: torch.Tensor
+    uncertainty: torch.Tensor
+
+    @property
+    def mobility(self):
+        # Reconstructing harder cases may not relax its own trust region.
+        return .12 + .88 * self.uncertainty.detach()
+
+
+class ConditionalChart(nn.Module):
+    """R G2 G1 [z, n + B_y(z)] + mu_y. An exact, triangular inverse for any z."""
+
+    def __init__(self, channels, prior_width, width, dim):
+        super().__init__()
+        self.dim = dim
+        self.fine = nn.Conv3d(prior_width, width, 1)
+        self.coarse = nn.Sequential(nn.Conv3d(channels, width, 1), nn.SiLU(),
+                                    nn.Conv3d(width, width, 3, padding=1, groups=width))
+        self.fuse = nn.Sequential(nn.SiLU(), nn.Conv3d(width, width, 1), nn.SiLU())
+        self.local = _head(width, 15 + 2*dim + 15)
+        self.uncertainty = nn.Conv3d(width, 15, 1)
+        i, j = torch.triu_indices(dim, dim)
+        self.register_buffer('i', i)
+        self.register_buffer('j', j)
+        self.register_buffer('factors', torch.where(i == j, 1., math.sqrt(2.)).view(1,-1,1,1,1))
+        self.register_buffer('frame', torch.eye(15))
+        self.register_buffer('form', torch.zeros(15-dim, len(i)))
+        self.form_delta = nn.Parameter(torch.randn_like(self.form)*.0002)
+
+    def forward(self, condition, features):
+        small = F.avg_pool3d(condition, (1, 2, 2), ceil_mode=True)
+        multiscale = F.interpolate(self.coarse(small), size=features.shape[2:], mode='nearest')
+        context = self.fuse(multiscale + self.fine(features))
+        origin, angles, scales = self.local(context).float().split([15, 2*self.dim, 15], 1)
+        angles = (.4 * angles.tanh()).chunk(2, 1)
+        rotations = tuple((angle.cos(), angle.sin()) for angle in angles)
+        return LocalGeometry(context, .35*origin.tanh(), rotations, 1+.6*scales.tanh(),
+                             self.uncertainty(context).float().sigmoid())
+
+    def rotate(self, value, geo, inverse=False):
+        d = self.dim
+        z, n = value.split((d, 15-d), 1)
+        # Two disjoint-within-layer sets of tangent/normal Givens pairs.
+        for layer in ((1, 0) if inverse else (0, 1)):
+            cosine, sine = geo.rotations[layer]
+            if inverse:
+                sine = -sine
+            offset = layer*(15-2*d)
+            a, b, c = n.split((offset, d, 15-2*d-offset), 1)
+            z, b = cosine*z - sine*b, sine*z + cosine*b
+            n = torch.cat((a, b, c), 1)
+        return torch.cat((z, n), 1)
+
+    def bend(self, z, geo):
+        # Diagonal scaling on both sides gives a conditional symmetric form.
+        t = z * geo.gain[:, :self.dim]
+        quadratic = t.index_select(1, self.i) * t.index_select(1, self.j)
+        design = quadratic * (self.factors / (1 + t.square().sum(1, keepdim=True)/9))
+        return _linear(design, self.form + self.form_delta) * geo.gain[:, self.dim:]
+
+    def decode(self, coords, geo):
+        with torch.autocast(coords.device.type, enabled=False):
+            z, n = coords.float().split((self.dim, 15-self.dim), 1)
+            bend = self.bend(z, geo)
+            local = self.rotate(torch.cat((z, n + bend), 1), geo)
+            return geo.origin + _linear(local, self.frame), bend
+
+    def inverse(self, detail, geo):
+        with torch.autocast(detail.device.type, enabled=False):
+            local = self.rotate(_linear(detail.float()-geo.origin, self.frame.T), geo, True)
+            z, n = local.split((self.dim, 15-self.dim), 1)
+            return torch.cat((z, n-self.bend(z, geo)), 1)
+
+
+class Velocity(nn.Module):
+    """Shared conditional transport field on the native LR grid."""
+    def __init__(self, width):
+        super().__init__()
+        self.inputs = nn.Conv3d(48, width, 1)
+        self.mix = nn.Sequential(nn.SiLU(), nn.Conv3d(width, width, 3, padding=1, groups=width),
+                                 nn.SiLU(), nn.Conv3d(width, width, 1))
+        self.output = nn.Sequential(nn.SiLU(), _head(width, 15))
+
+    def forward(self, offset, detail, dc, geo, time):
+        t = time.expand_as(dc)
+        values = torch.cat((offset, detail, geo.uncertainty.detach(), dc, t, t*(1-t)), 1)
+        features = geo.context + self.inputs(values)
+        velocity = self.output(features + self.mix(features)).float()
+        return geo.mobility * (3 * torch.tanh(velocity / 3))
+
+
+@dataclass
+class Source:
+    base: torch.Tensor
+    lr: torch.Tensor
+    raw_mean: torch.Tensor
+    mean: torch.Tensor
+    dc: torch.Tensor
+    center: torch.Tensor
+    geo: LocalGeometry
+
+
+class GeometricFlowSR25D(IsoHATBridge25D):
+    geometric_flow = True
+
+    def __init__(self, dim=128, bridge_width=96, tangent_dim=6, flow_width=48, source_std=.18, **kwargs):
+        super().__init__(dim=dim, bridge_width=bridge_width, **kwargs)
+        if (type(tangent_dim) is not int or not 5 <= tangent_dim <= 7 or not 0 < source_std <= 1
+                or self.residual_correction or self.detail_bridge or self.solver != 'euler'
+                or self.state_codec != 'pixel_unshuffle' or not self.use_band_whitening):
+            raise ValueError('Invalid geometric flow prior, chart dimension or source scale')
+        # Fold the old zero-state convolution and t=0 embedding into constants.
+        del self.state, self.time
+        self.start_offset = nn.Parameter(torch.zeros(1, bridge_width, 1, 1, 1))
+        self.start_mod = nn.Parameter(torch.zeros(1, bridge_width*2, 1, 1, 1))
+        self.chart = ConditionalChart(dim, bridge_width, flow_width, tangent_dim)
+        self.flow = Velocity(flow_width)
+        self.source_std = source_std
+        self.observation = ObservationV6()
+        self.register_buffer('observation_tolerance', torch.zeros(()))
+
+    @torch.no_grad()
+    def set_band_statistics(self, payload):
+        frame, form = payload['frame'], payload['form']
+        tol = float(payload['observation_tolerance'])
+        if (frame.shape != self.chart.frame.shape or form.shape != self.chart.form.shape
+                or not torch.allclose(frame.T @ frame, torch.eye(15, device=frame.device), atol=1.e-5)
+                or not torch.isfinite(form).all() or not 0 <= tol <= 5/255 + 1.e-8
+                or not (payload['state_std'] == payload['state_std'][0]).all()):
+            raise ValueError('Invalid TRAIN frame, quadratic form, shared scale or observation tolerance')
+        super().set_band_statistics(payload)
+        self.chart.frame.copy_(frame)
+        self.chart.form.copy_(form)
+        self.observation_tolerance.fill_(tol)
+
+    @torch.no_grad()
+    def import_prior(self, saved):
+        names = ('lr_encoder.', 'condition.', 'norm.', 'bridge.', 'endpoint.', 'refinement.')
+        current = self.state_dict()
+        keep = {key for key in current if key.startswith(names)}
+        old = {key for key in saved if key.startswith(names)}
+        if keep != old or 'correction.weight' not in saved or 'detail_lift.mix.weight' in saved:
+            raise ValueError('Expected compatible V4 prior layers')
+        embed = saved['time.0.weight'].new_tensor([[0., 0., 0., 1.]])
+        hidden = F.silu(F.linear(embed, saved['time.0.weight'], saved['time.0.bias']))
+        modulation = F.linear(hidden, saved['time.2.weight'], saved['time.2.bias'])
+        current.update({k: saved[k] for k in keep})
+        current.update(start_offset=saved['state.bias'].view_as(self.start_offset),
+                       start_mod=modulation.view_as(self.start_mod))
+        self.load_state_dict(current, strict=True)
+
+    @property
+    def scale(self):
+        return self.state_std.flatten()[0] + 1.e-6
+
+    def forward(self, condition):
+        anchor = self.condition(condition)
+        mixed = self.norm(anchor + self.start_offset.to(anchor))
+        gain, bias = self.start_mod.to(mixed).chunk(2, 1)
+        features = self.bridge(anchor + mixed*(1+gain) + bias)
+        return self.endpoint(features), features
+
+    def details(self, image, base):
+        return (self.atlas_codec.encode(image.float()-base.float())[:, 1:] - self.band_mean[:, 1:])/self.scale
+
+    def source(self, lr, base, condition):
+        first, features = self(condition)
+        prior = self.decode_prediction(first.float(), base, condition, bridge_features=features)
+        geo = self.chart(condition, features)
+        with torch.autocast(lr.device.type, enabled=False):
+            # The prior is expressed in the *reference* frame, not the inverse
+            # of the moving chart. Decoding cannot cancel the learned geometry.
+            center = _linear(self.details(prior, base), self.chart.frame.T)
+            raw = self.observation.downsample(prior)
+            tol = self.observation_tolerance
+            mean = lr + torch.clamp(raw-lr, -tol, tol)
+            dc = 4*(mean - self.observation.downsample(base))
+            return Source(base, lr, raw, mean, dc, center, geo)
+
+    def lift(self, source, detail):
+        # Each of the other 15 bands has exactly zero cell mean. Fixing this
+        # one Haar coefficient constrains every state, including FM samples.
+        with torch.autocast(detail.device.type, enabled=False):
+            high = self.band_mean[:, 1:] + self.scale*detail
+            # Keep DC outside TF32 GEMM to avoid rounding the observation.
+            bands = torch.cat((torch.zeros_like(source.dc), high), 1)
+            image = source.base.float() + self.atlas_codec.decode(bands)
+            b, c, z, h, w = source.dc.shape
+            blocks = image.reshape(b, c, z, h, 4, w, 4)
+            return (blocks + .25*source.dc[..., :, None, :, None]).reshape_as(image)
+
+    def velocity(self, source, state, t, detail):
+        return self.flow(state-source.center, detail, (source.mean-source.lr)/self.scale, source.geo, t)
+
+    def sample_start(self, source, generator=None):
+        noise = torch.randn(source.center.shape, device=source.center.device,
+                            dtype=source.center.dtype, generator=generator)
+        return source.center + self.source_std * source.geo.mobility * noise
+
+    def integrate(self, source, start):
+        t = start.new_zeros((len(start), 1, 1, 1, 1))
+        initial, _ = self.chart.decode(start, source.geo)
+        v0 = self.velocity(source, start, t, initial)
+        mid = start + .5*v0
+        middle, _ = self.chart.decode(mid, source.geo)
+        v1 = self.velocity(source, mid, t+.5, middle)
+        detail, bend = self.chart.decode(mid + .5*v1, source.geo)
+        return detail, middle, bend, v0, v1
+
+    @torch.no_grad()
+    def restore(self, lr, base=None, steps=2, generator=None, atlas=None, *, stochastic=False):
+        if steps != 2 or atlas is not None:
+            raise ValueError('Geometric flow has a two-step solver with an internal chart')
+        source = self.source(lr, self.prepare_base(lr) if base is None else base, self.lr_encoder(lr))
+        start = self.sample_start(source, generator) if stochastic else source.center
+        detail = self.integrate(source, start)[0]
+        return self.observation.project_bounded(self.lift(source, detail), lr, self.observation_tolerance)
+
+
+def flow_objective(obj, lr, hr, base, condition):
+    m = obj.model
+    source = m.source(lr, base, condition)
+    detail, middle, bend, v0, v1 = m.integrate(source, source.center)
+    prediction = m.lift(source, detail)
+    # Paired targets only enter supervision. Nothing in the deployed rollout
+    # sees the HR endpoint, random time, or a teacher-forced intermediate.
+    with torch.no_grad(), torch.autocast(lr.device.type, enabled=False):
+        target = m.details(hr, base)
+        endpoint = m.chart.inverse(target, source.geo)
+        error = (endpoint-source.center).abs()
+        uncertainty_target = error / (.35+error)
+        start = m.sample_start(source)
+        time = torch.rand((len(hr), 1, 1, 1, 1), device=hr.device)
+        point = torch.lerp(start, endpoint, time)
+        teacher_detail, _ = m.chart.decode(point, source.geo)
+        target_velocity = endpoint-start
+    velocity = m.flow(point-source.center.detach(), teacher_detail,
+                      (source.mean.detach()-lr)/m.scale, source.geo, time)
+    terms = obj.reconstruction(prediction, hr, residual_scale=m.state_std.flatten()[0])
+    with torch.autocast(lr.device.type, enabled=False):
+        squared = (detail-target).square()
+        terms.update(flow_matching=(velocity-target_velocity).square().mean(),
+                     uncertainty_loss=(source.geo.uncertainty-uncertainty_target).square().mean(),
+                     hf_nmse=squared.mean(), coarse_nmse=squared[:, (0,3,4)].mean(),
+                     midpoint_nmse=(middle-target).square().mean(),
+                     mean_nmse=((source.raw_mean-m.observation.downsample(hr))/m.scale).square().mean())
+        terms['loss'] = terms['loss'] + sum(terms[k]*w for k,w in obj.cfg['flow_loss'].items())
+    with torch.no_grad(), torch.autocast(lr.device.type, enabled=False):
+        violation = torch.zeros((), device=lr.device)
+        for image in (m.lift(source, middle), prediction):
+            violation = torch.maximum(violation, (m.observation.downsample(image)-lr).abs().amax())
+        terms.update(curvature_rms=bend.square().mean().sqrt(),
+                     velocity_rms=(.5*(v0.square().mean()+v1.square().mean())).sqrt(),
+                     gate_mean=source.geo.mobility.mean(),
+                     dc_violation=(violation-m.observation_tolerance).relu(),
+                     start_residual_rms_ratio=(source.center.square().mean() /
+                                               target.square().mean().clamp_min(1.e-8)).sqrt())
+    return terms

@@ -18,7 +18,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 from .datasets import build_mri_split_dataset, training_data
 from .distributed import initialize_distributed
-from .mri_v2 import V2Objective, is_isohat, make_model, soft_pareto, inference_predictor
+from .mri_v2 import V2Objective, is_isohat, is_v6, make_model, soft_pareto, inference_predictor
 from .runtime import atomic_save, fingerprint, read_config, project_path, load_checkpoint, setup
 from .training_state import ModelEMA, warmup_cosine
 
@@ -111,6 +111,17 @@ def evaluation_config(cfg):
     return {**cfg, 'data': {**cfg['data'], 'patch_size': patch}}
 
 
+def _optimizer_groups(parameters, settings, model):
+    if getattr(model, 'geometric_flow', False):
+        multiplier = settings.get('flow_lr_multiplier', 1.)
+        if not math.isfinite(multiplier) or multiplier <= 0:
+            raise ValueError('Invalid learning rate multiplier for the new flow and chart')
+        new = set(model.chart.parameters()) | set(model.flow.parameters())
+        parameters = [dict(params=[p for p in parameters if p not in new]),
+                      dict(params=[p for p in parameters if p in new], lr=settings['learning_rate']*multiplier)]
+    return parameters
+
+
 def _optimizer(parameters, settings, device):
     kwargs = dict(lr=settings["learning_rate"], weight_decay=settings.get("weight_decay", 1.e-4))
     if device.type == "cuda":
@@ -173,6 +184,9 @@ def geometry_contract(cfg, digest):
     if is_isohat(cfg):
         contract.update(state_codec=cfg['model'].get('state_codec','pixel_unshuffle'),
                         atlas_codec='haar', geometry_augmentation=False)
+    if is_v6(cfg):
+        contract.update(chart='conditional_quadratic_v6', tangent_dim=cfg['model']['tangent_dim'],
+                        geometry=cfg['geometry'], observation='box4_train_p95')
     return contract
 
 
@@ -194,6 +208,7 @@ def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
     phase_sum, phase_squared = total.new_zeros(()), total.new_zeros(())
     is_phase = cfg['model'].get('state_codec','pixel_unshuffle') == 'pixel_unshuffle'
     use_atlas = bool(cfg.get('atlas_weight',0.))
+    flow = is_v6(cfg)
     patches, lows, case_ids = [], [], []
     count = processed = 0
     model.eval()
@@ -213,7 +228,11 @@ def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
             phase_sum += physical.sum()
             phase_squared += physical.square().sum()
         count += coeff.numel()//16
-        if use_atlas:
+        if flow:
+            sites = cfg['geometry']['sites_per_case']
+            locations = torch.randint(math.prod(coeff.shape[2:]), (len(lr), sites), generator=generator)
+            patches.append(_site_rows(coeff[:,1:], locations.to(device)).flatten(0,1).cpu())
+        elif use_atlas:
             grid_sites = math.prod(coeff.shape[2:])
             locations = torch.stack([torch.randperm(grid_sites,generator=generator)[:settings.get('sites_per_case',64)]
                                      for _ in range(len(lr))]).to(device)
@@ -238,6 +257,15 @@ def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
     contract = geometry_contract(cfg,digest)
     stats = dict(mean=mean,std=std,state_mean=state_mean,state_std=state_std,
                  identity={'split':'train',**contract},coefficient_count=count)
+    if flow:
+        from .observation_v6 import fit_observation_v6
+        from .mri_v6 import fit_frame
+        report = fit_observation_v6(dataset, max_cases=cfg['geometry']['calibration_cases'], seed=seed)
+        chart, diagnostics = fit_frame(torch.cat(patches), stats, model.chart.dim, seed)
+        stats.update(chart, observation_tolerance=report['tolerance'])
+        model.set_band_statistics(stats)
+        return dict(statistics=stats, jetatlas=None, manifest=digest, contract=contract,
+                    diagnostics=dict(train_case_count=len(dataset.cases), observation=report, **diagnostics))
     model.set_band_statistics(stats)
     atlas = None
     if use_atlas:
@@ -374,6 +402,9 @@ def validate(model, cases, cfg, context, directory, atlas=None, extractors=None,
         records = [r for shard in gathered for r in shard]
     if sorted(r['case_id'] for r in records) != sorted(c.id for c in cases):
         raise RuntimeError('Incomplete or duplicated whole-case VAL coverage')
+    if is_v6(cfg):
+        from .mri_infer import observation_summary
+        metrics.update(observation_summary(records))
     return metrics, records
 
 
@@ -420,18 +451,23 @@ def initialize_from_ema(model, cfg, digest):
     parent = load_checkpoint(path)
     if (parent.get('format_version') != 6 or parent.get('manifest_sha256') != digest
             or parent.get('evaluation_weights') != 'ema' or parent.get('next_batch', 0)
-            or 'test' in parent['config']['data'] or not model.detail_bridge
+            or 'test' in parent['config']['data'] or not (model.detail_bridge or is_v6(cfg))
             or parent['config']['base_interpolation'] != cfg['base_interpolation']):
         raise ValueError('Incompatible initial EMA or different TRAIN/VAL cohort')
     current = model.state_dict()
     saved = parent['ema_model']
-    missing = {key for key in current if key.startswith('detail_lift.')}
-    if not missing or set(saved) != set(current)-missing:
-        raise ValueError('Only the new detail lift may be missing from the v4 EMA')
     for key in ('state_std','state_mean','band_mean','band_std'):
         if not torch.allclose(saved[key], current[key].cpu(), rtol=1.e-4, atol=1.e-6):
             raise ValueError('Initial EMA TRAIN residual scales do not match the new fit')
         saved[key] = current[key]
+    if is_v6(cfg):
+        model.import_prior(saved)
+        print(json.dumps({'initial_ema_epoch':parent['epoch'], 'new_modules':['chart', 'flow'],
+                          'initial_sha256':settings['initial_sha256']}),flush=True)
+        return
+    missing = {key for key in current if key.startswith('detail_lift.')}
+    if not missing or set(saved) != set(current)-missing:
+        raise ValueError('Only the new detail lift may be missing from the v4 EMA')
     model.load_state_dict({**current, **saved}, strict=True)
     print(json.dumps({'initial_ema_epoch':parent['epoch'], 'new_parameters':sorted(missing),
                       'initial_sha256':settings['initial_sha256']}),flush=True)
@@ -577,7 +613,7 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                 generator=torch.Generator().manual_seed(settings['seed']+context.rank),
                 **({'prefetch_factor':4} if workers else {}))
             parameters = [p for p in objective.parameters() if p.requires_grad]
-            optimizer = _optimizer(parameters,settings,context.device)
+            optimizer = _optimizer(_optimizer_groups(parameters, settings, model), settings, context.device)
             accumulation = settings.get('accumulation_steps',1)
             scheduler = warmup_cosine(optimizer,settings,math.ceil(epoch_batches/accumulation))
             next_batch = old.get('next_batch',0) if continuing else 0
@@ -608,7 +644,8 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                     torch.distributed.all_gather_object(all_ranks,local)
 
                 def save():
-                    checkpoint=dict(format_version=6,algorithm='frequency_split_conditional_bridge',config=cfg,
+                    algorithm = 'conditional_geometric_flow' if is_v6(cfg) else 'frequency_split_conditional_bridge'
+                    checkpoint=dict(format_version=6,algorithm=algorithm,config=cfg,
                         epoch=epoch,next_batch=cursor,rank_progress=all_ranks,stage=stage,
                         model=model.state_dict(),ema_model=ema.model.state_dict(),ema_updates=ema.updates,
                         evaluation_weights='ema',jetatlas=bank['jetatlas'],
@@ -658,7 +695,7 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                     batches += 1
                     report_batches += 1
                     milestone = (final and ema.updates == five_percent and
-                                 cfg['model'].get('residual_correction', False)) if isohat else False
+                                 (is_v6(cfg) or cfg['model'].get('residual_correction', False))) if isohat else False
                     if (index==next_batch or (index+1)%settings.get('report_every_updates',32)==0 or milestone) and context.is_main:
                         loss_value = float(terms['loss'].detach())
                         report_end = time.perf_counter()
@@ -672,6 +709,11 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                             sample['gradient_norm']=float(grad_norm.detach())
                         if 'jet_potential' in terms:
                             sample['jet_potential']=float(terms['jet_potential'].detach())
+                        if is_v6(cfg):
+                            for key in (*cfg['flow_loss'], 'curvature_rms', 'velocity_rms', 'gate_mean',
+                                        'dc_violation', 'start_residual_rms_ratio', 'normalized_mse', 'texture_ssim'):
+                                if key in terms:
+                                    sample[key] = float(terms[key].detach())
                         if 'start_residual' in terms:
                             sample['start_residual']=float(terms['start_residual'].detach())
                             sample['start_residual_rms_ratio']=float(terms['start_residual_rms_ratio'].detach())

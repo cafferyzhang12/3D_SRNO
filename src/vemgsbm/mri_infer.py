@@ -30,6 +30,7 @@ from .bridge import reconstruct
 from .distributed import initialize_distributed
 from .infer import tile_starts
 from .mri_data import index_cases, read_plane
+from .mri_v2 import is_v6
 from .network import diffusion_adjusted_model
 from .runtime import (atomic_save, build_models, fingerprint, load_checkpoint, project_path,
                       sampling_geometry_guidance, sampling_momentum_guidance, sampling_noise, setup)
@@ -210,10 +211,75 @@ def _validate_mri_checkpoint(checkpoint):
     return config
 
 
+# Allow FP32 projection and Hann accumulation roundoff. Always report the
+# actual excess over the fitted tolerance, without subtracting this allowance.
+_OBSERVATION_ROUNDOFF = 1.e-6
+
+
+def _check_observations(mean, case, reader, model, device, xy_tiled):
+    """Check the final, unpadded output against the exact LR planes used for inference."""
+    tolerance = float(model.observation_tolerance)
+    if not 0 <= tolerance <= 1:
+        raise ValueError("Expected a normalized finite V6 observation tolerance")
+    h, w = case.lr_shape
+
+    def errors(plane, low):
+        # Check independently of the model's FP32 pooling implementation.
+        pooled = plane.reshape(h, 4, w, 4).mean(axis=(1, 3), dtype=np.float64)
+        return np.abs(pooled - low)
+
+    max_error = total = 0.
+    reprojected = 0
+    for z in range(len(case.lq)):
+        low, plane = reader(z), mean[z]
+        error = errors(plane, low)
+        if xy_tiled and error.max() > tolerance + _OBSERVATION_ROUNDOFF:
+            # XY Hann weights vary within a 4x4 cell. With a single XY window
+            # they cancel and the Z-only weighted mean is already feasible.
+            high = torch.from_numpy(plane)[None, None, None].to(device)
+            native = torch.from_numpy(low)[None, None, None].to(device)
+            projected = model.observation.project_bounded(high, native, tolerance=model.observation_tolerance)
+            plane[:] = projected[0, 0, 0].cpu().numpy()
+            reprojected += 1
+            error = errors(plane, low)
+        peak = float(error.max())
+        if not math.isfinite(peak) or peak > tolerance + _OBSERVATION_ROUNDOFF:
+            y, x = np.unravel_index(error.argmax(), error.shape)
+            raise RuntimeError(f"V6 observation mismatch in {case.id}/{case.stems[z]} LR({y},{x}): "
+                               f"error={peak:.9g}, tolerance={tolerance:.9g}")
+        max_error = max(max_error, peak)
+        total += float(error.sum())
+    blocks = len(case.lq) * h * w
+    return dict(observation_blocks=blocks, observation_tolerance=tolerance,
+                observation_roundoff=_OBSERVATION_ROUNDOFF, observation_max_abs_error=max_error,
+                observation_max_excess=max(0., max_error - tolerance), observation_mean_abs_error=total / blocks,
+                observation_reprojected_slices=reprojected)
+
+
+def observation_summary(records):
+    """Pool by native LR cell after gathering the disjoint case shards."""
+    if not records or len({row["observation_tolerance"] for row in records}) != 1:
+        raise RuntimeError("Missing or inconsistent V6 observation tolerance")
+    if any(row["observation_blocks"] * 16 != row["pixel_count"] for row in records):
+        raise RuntimeError("Incomplete V6 observation coverage")
+    blocks = sum(row["observation_blocks"] for row in records)
+    total = math.fsum(row["observation_mean_abs_error"] * row["observation_blocks"] for row in records)
+    return dict(observation_blocks=blocks, observation_tolerance=records[0]["observation_tolerance"],
+                observation_roundoff=_OBSERVATION_ROUNDOFF,
+                observation_max_abs_error=max(row["observation_max_abs_error"] for row in records),
+                observation_max_excess=max(row["observation_max_excess"] for row in records),
+                observation_mean_abs_error=total / blocks,
+                observation_reprojected_slices=sum(row["observation_reprojected_slices"] for row in records))
+
+
 @torch.no_grad()
 def _infer_case(case, folder, model, geometry, config, device, seed, steps, samples, *, replay_tile=None,
                 volume_predictor=None):
     scale = config["data"]["scale"]
+    check_observations = is_v6(config)
+    if check_observations and (scale != 4 or steps != 2 or samples != 1 or volume_predictor is None
+                               or config.get("online_atlas") or config.get("tta_mode", "none") != "none"):
+        raise ValueError("V6 requires one offline two-step native LR x4 evaluation without TTA")
     patch = tuple(config.get("external", {}).get("eval_patch_zyx", config["data"]["patch_size"]))
     guidance = sampling_geometry_guidance(config)
     momentum_guidance = sampling_momentum_guidance(config)
@@ -237,7 +303,8 @@ def _infer_case(case, folder, model, geometry, config, device, seed, steps, samp
     y_starts = spatial_starts(shape[1], patch[1])
     x_starts = spatial_starts(shape[2], patch[2])
 
-    @lru_cache(maxsize=max(1, patch[0] * 2))
+    # Keep just this case's native LR for the V6 audit, without rereading PNGs.
+    @lru_cache(maxsize=len(case.lq) if check_observations else max(1, patch[0] * 2))
     def reader(index):
         return _read_lq(case, index)
 
@@ -339,9 +406,14 @@ def _infer_case(case, folder, model, geometry, config, device, seed, steps, samp
             print(f"{case.id}: completed sample {sample + 1}/{samples}, {shape[0]} slices", flush=True)
         for z in range(shape[0]):
             variance[z] = np.maximum(variance[z] / max(samples - 1, 1), 0)
+        if check_observations:
+            observations = _check_observations(mean, case, reader, model, device,
+                                                xy_tiled=len(y_starts) > 1 or len(x_starts) > 1)
         mean.flush()
         variance.flush()
         metrics = case_metrics(mean, case) if case.hq is not None else None
+        if check_observations and metrics is not None:
+            metrics.update(observations)
     finally:
         reader.cache_clear()
         mean._mmap.close()
