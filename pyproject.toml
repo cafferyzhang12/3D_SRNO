@@ -13,6 +13,7 @@ dependencies = ["torch>=2.3", "numpy>=1.24", "PyYAML>=6", "Pillow>=9.5", "scikit
 atlas = ["neural-atlas-lab==0.1.0"]
 test = ["pytest"]
 perceptual = ["lpips==0.1.4", "torch-fidelity==0.3.0"]
+public = ["nibabel>=5", "scipy>=1.10", "SimpleITK>=2.3", "nipreps-synthstrip==0.0.1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

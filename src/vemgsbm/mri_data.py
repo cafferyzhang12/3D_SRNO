@@ -25,6 +25,7 @@ from .mri_transforms import transform_volume
 SIDECAR = ".mri_sequence_positions.json"
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 TRAIN_MEMMAP_FILES = {"lr": "train_lr.uint8.bin", "hr": "train_hr.uint8.bin"}
+TRAIN_MEMMAP_DTYPES = {8: np.dtype("u1"), 16: np.dtype("<u2")}
 
 
 def _haar_statistics(value, mean, std):
@@ -411,13 +412,19 @@ def data_fingerprint(cases: Sequence[MRICase]) -> str:
 
 
 def _train_memmap_manifest(cases: Sequence[MRICase]) -> dict:
-    """Describe the contiguous uint8 layout for the complete, indexed TRAIN set."""
+    """Store unsigned TRAIN pixels little-endian. All sizes and offsets are in bytes."""
+    if not cases or cases[0].bits not in TRAIN_MEMMAP_DTYPES:
+        raise ValueError("TRAIN memmap requires nonempty 8-bit or 16-bit MRI cases")
+    bits = cases[0].bits
+    dtype = TRAIN_MEMMAP_DTYPES[bits]
+    # Keep the original uint8 manifest and its pinned SHA-256 unchanged.
+    files = TRAIN_MEMMAP_FILES if bits == 8 else {"lr": "train_lr.uint16.bin", "hr": "train_hr.uint16.bin"}
     sizes = dict(lr=0, hr=0)
     records = {}
     pair_count = 0
     for case in sorted(cases, key=lambda case: natural_key(case.id)):
-        if case.id in records or case.bits != 8 or not case.hq or len(case.lq) != len(case.hq):
-            raise ValueError(f"TRAIN uint8 memmap requires unique paired 8-bit MRI cases: {case.id}")
+        if case.id in records or case.bits != bits or not case.hq or len(case.lq) != len(case.hq):
+            raise ValueError(f"TRAIN {dtype.name} memmap requires unique paired {bits}-bit MRI cases: {case.id}")
         count = len(case.lq)
         lr_shape = list(case.lr_shape)
         hr_shape = [size * case.scale for size in lr_shape]
@@ -425,11 +432,11 @@ def _train_memmap_manifest(cases: Sequence[MRICase]) -> dict:
                                 lr_offset=sizes["lr"], hr_offset=sizes["hr"],
                                 normalization_scale=case.normalization_scale,
                                 normalization_offset=case.normalization_offset)
-        sizes["lr"] += count * math.prod(lr_shape)
-        sizes["hr"] += count * math.prod(hr_shape)
+        sizes["lr"] += count * math.prod(lr_shape) * dtype.itemsize
+        sizes["hr"] += count * math.prod(hr_shape) * dtype.itemsize
         pair_count += count
-    manifest = dict(version=1, split="train", dtype="uint8", train_fingerprint=data_fingerprint(cases),
-                    files=TRAIN_MEMMAP_FILES, sizes=sizes, pair_count=pair_count, cases=records)
+    manifest = dict(version=1, split="train", dtype=dtype.name, train_fingerprint=data_fingerprint(cases),
+                    files=files, sizes=sizes, pair_count=pair_count, cases=records)
     encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     manifest["manifest_sha256"] = hashlib.sha256(encoded).hexdigest()
     return manifest
@@ -440,7 +447,7 @@ def _load_train_memmap(directory: Path, cases: Sequence[MRICase]) -> dict:
         manifest = json.load(stream)
     if manifest != _train_memmap_manifest(cases):
         raise ValueError(f"TRAIN memmap manifest differs from the indexed case layout: {directory}")
-    for kind, filename in TRAIN_MEMMAP_FILES.items():
+    for kind, filename in manifest["files"].items():
         path = directory / filename
         if path.stat().st_size != manifest["sizes"][kind]:
             raise ValueError(f"TRAIN memmap binary size differs from the manifest: {path}")
@@ -449,7 +456,7 @@ def _load_train_memmap(directory: Path, cases: Sequence[MRICase]) -> dict:
 
 def _memmap_case_volume(mapping, record, kind):
     shape = (record["count"], *record[kind + "_shape"])
-    offset = record[kind + "_offset"]
+    offset = record[kind + "_offset"] // mapping.itemsize
     return mapping[offset:offset + math.prod(shape)].reshape(shape)
 
 
@@ -532,8 +539,8 @@ class PairedMRIPatchDataset(Dataset):
         self.return_base = return_base
         self.fast_trusted = fast_trusted and split == "train"
         self._memmap_dir = Path(memmap_dir) if memmap_dir is not None else None
-        self._memmap_cases = (None if self._memmap_dir is None else
-                              _load_train_memmap(self._memmap_dir, self.all_cases)["cases"])
+        self._memmap_manifest = (None if self._memmap_dir is None else
+                                 _load_train_memmap(self._memmap_dir, self.all_cases))
         self._memmaps = None
         self._memmap_pid = None
         self._windows = []
@@ -579,10 +586,11 @@ class PairedMRIPatchDataset(Dataset):
     def _memmap_patch(self, case, z, y, x, depth, height, width):
         pid = os.getpid()
         if self._memmap_pid != pid:
-            self._memmaps = {kind: np.memmap(self._memmap_dir / name, dtype=np.uint8, mode="r")
-                             for kind, name in TRAIN_MEMMAP_FILES.items()}
+            dtype = TRAIN_MEMMAP_DTYPES[case.bits]
+            self._memmaps = {kind: np.memmap(self._memmap_dir / name, dtype=dtype, mode="r")
+                             for kind, name in self._memmap_manifest["files"].items()}
             self._memmap_pid = pid
-        record = self._memmap_cases[case.id]
+        record = self._memmap_manifest["cases"][case.id]
         scale = self.scale
         lr_height, lr_width = height // scale, width // scale
         planes = slice(z, z + depth)

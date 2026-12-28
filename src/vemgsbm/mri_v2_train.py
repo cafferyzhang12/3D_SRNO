@@ -186,7 +186,9 @@ def geometry_contract(cfg, digest):
                         atlas_codec='haar', geometry_augmentation=False)
     if is_v6(cfg):
         contract.update(chart='conditional_quadratic_v6', tangent_dim=cfg['model']['tangent_dim'],
-                        geometry=cfg['geometry'], observation='box4_train_p95')
+                        geometry=cfg['geometry'], observation=cfg['model'].get('observation_model','box4_train_p95'))
+        if 'observation_size' in cfg['model']:
+            contract['observation_size'] = cfg['model']['observation_size']
     return contract
 
 
@@ -260,7 +262,11 @@ def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
     if flow:
         from .observation_v6 import fit_observation_v6
         from .mri_v6 import fit_frame
-        report = fit_observation_v6(dataset, max_cases=cfg['geometry']['calibration_cases'], seed=seed)
+        if model.whole_plane:
+            report = dict(operator=model.observation.kind, tolerance=0.5/65535,
+                          source='synthetic_uint16_rounding', bounded_projection='alternating_8')
+        else:
+            report = fit_observation_v6(dataset, max_cases=cfg['geometry']['calibration_cases'], seed=seed)
         chart, diagnostics = fit_frame(torch.cat(patches), stats, model.chart.dim, seed)
         stats.update(chart, observation_tolerance=report['tolerance'])
         model.set_band_statistics(stats)
@@ -336,7 +342,7 @@ def prepare_train_geometry(model, dataset, cfg, device, digest):
 
 @torch.no_grad()
 def validate(model, cases, cfg, context, directory, atlas=None, extractors=None, steps=None,
-             *, predictor_factory=None):
+             *, predictor_factory=None, slice_psnr=False):
     """Unchanged Hann inference, pooled SSE, equal slices, exact perceptual models."""
     from .mri_infer import _infer_case
     from .mri_perceptual import FeatureMoments, consume_case, frechet_distance, load_extractors
@@ -360,6 +366,12 @@ def validate(model, cases, cfg, context, directory, atlas=None, extractors=None,
                 _, row = _infer_case(case,folder,model,None,inference_cfg,context.device,
                     cfg['train']['validation_seed'],steps or cfg['sampling']['steps'],1,
                     volume_predictor=predictor_factory(case, predictor) if predictor_factory else predictor)
+                if slice_psnr:
+                    # Reuse the scored final slices. Match the pooled PSNR floor for exact matches.
+                    slices = row['slices']
+                    row['mean_slice_psnr'] = math.fsum(
+                        -10*math.log10(max(s['mse'], 1.e-30)) for s in slices) / len(slices)
+                    row['perfect_slice_count'] = sum(s['perfect_match'] for s in slices)
                 diagnostics = np.zeros(4, dtype=np.float64)
 
                 def observe(prediction, truth):
@@ -550,8 +562,9 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
         if old:
             model.load_state_dict(old['model'])
             if atlas is not None: atlas.load_state_dict(old['jetatlas_state'])
-        elif settings.get('initial_ema'):
-            initialize_from_ema(model,cfg,digest)
+        elif settings.get('initial_ema') or is_v6(cfg):
+            if settings.get('initial_ema'):
+                initialize_from_ema(model,cfg,digest)
             # Match the probe's independent marginal noise streams across ranks.
             torch.manual_seed(settings['seed']+context.rank)
         paired, features = load_extractors(project_path(cfg['perceptual']['weights_dir']),context.device)

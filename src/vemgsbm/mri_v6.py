@@ -178,7 +178,8 @@ class Source:
 class GeometricFlowSR25D(IsoHATBridge25D):
     geometric_flow = True
 
-    def __init__(self, dim=128, bridge_width=96, tangent_dim=6, flow_width=48, source_std=.18, **kwargs):
+    def __init__(self, dim=128, bridge_width=96, tangent_dim=6, flow_width=48, source_std=.18,
+                 observation_model='box4', observation_size=None, **kwargs):
         super().__init__(dim=dim, bridge_width=bridge_width, **kwargs)
         if (type(tangent_dim) is not int or not 5 <= tangent_dim <= 7 or not 0 < source_std <= 1
                 or self.residual_correction or self.detail_bridge or self.solver != 'euler'
@@ -191,7 +192,12 @@ class GeometricFlowSR25D(IsoHATBridge25D):
         self.chart = ConditionalChart(dim, bridge_width, flow_width, tangent_dim)
         self.flow = Velocity(flow_width)
         self.source_std = source_std
-        self.observation = ObservationV6()
+        self.whole_plane = observation_model != 'box4'
+        if self.whole_plane:
+            from .public_observation import PlaneObservation
+            self.observation = PlaneObservation(observation_model, observation_size)
+        else:
+            self.observation = ObservationV6()
         self.register_buffer('observation_tolerance', torch.zeros(()))
 
     @torch.no_grad()
@@ -246,6 +252,12 @@ class GeometricFlowSR25D(IsoHATBridge25D):
             # The prior is expressed in the *reference* frame, not the inverse
             # of the moving chart. Decoding cannot cancel the learned geometry.
             center = _linear(self.details(prior, base), self.chart.frame.T)
+            if self.whole_plane:
+                # The Haar DC is a cell mean. A filtered measurement is not.
+                # Preserve the prior's DC and condition the flow on its LR error.
+                raw = self.observation.linear(prior)
+                dc = 4 * F.avg_pool3d(prior.float() - base.float(), (1, 4, 4))
+                return Source(base, lr, raw, raw, dc, center, geo)
             raw = self.observation.downsample(prior)
             tol = self.observation_tolerance
             mean = lr + torch.clamp(raw-lr, -tol, tol)
@@ -262,7 +274,10 @@ class GeometricFlowSR25D(IsoHATBridge25D):
             image = source.base.float() + self.atlas_codec.decode(bands)
             b, c, z, h, w = source.dc.shape
             blocks = image.reshape(b, c, z, h, 4, w, 4)
-            return (blocks + .25*source.dc[..., :, None, :, None]).reshape_as(image)
+            image = (blocks + .25*source.dc[..., :, None, :, None]).reshape_as(image)
+            if self.whole_plane:
+                return self.observation.project(image, source.lr)
+            return image
 
     def velocity(self, source, state, t, detail):
         return self.flow(state-source.center, detail, (source.mean-source.lr)/self.scale, source.geo, t)
@@ -314,11 +329,12 @@ def flow_objective(obj, lr, hr, base, condition):
     terms = obj.reconstruction(prediction, hr, residual_scale=m.state_std.flatten()[0])
     with torch.autocast(lr.device.type, enabled=False):
         squared = (detail-target).square()
+        mean_target = m.observation.linear(hr) if m.whole_plane else m.observation.downsample(hr)
         terms.update(flow_matching=(velocity-target_velocity).square().mean(),
                      uncertainty_loss=(source.geo.uncertainty-uncertainty_target).square().mean(),
                      hf_nmse=squared.mean(), coarse_nmse=squared[:, (0,3,4)].mean(),
                      midpoint_nmse=(middle-target).square().mean(),
-                     mean_nmse=((source.raw_mean-m.observation.downsample(hr))/m.scale).square().mean())
+                     mean_nmse=((source.raw_mean-mean_target)/m.scale).square().mean())
         terms['loss'] = terms['loss'] + sum(terms[k]*w for k,w in obj.cfg['flow_loss'].items())
     with torch.no_grad(), torch.autocast(lr.device.type, enabled=False):
         violation = torch.zeros((), device=lr.device)

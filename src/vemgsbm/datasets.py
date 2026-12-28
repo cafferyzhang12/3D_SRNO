@@ -50,7 +50,7 @@ def build_mri_split_dataset(cfg, split, cases, *, return_base=True, fast_trusted
         augment=data.get('augment', False), memmap_dir=project_path(cache_dir) if cache_dir else None,
         require_full_plane=is_train and settings.get('require_full_plane', False))
     print(json.dumps({'split': split, 'epoch_patches': len(dataset), 'patch_size': patch_size,
-                      'storage': 'uint8_memmap' if cache_dir else 'png',
+                      'storage': f'uint{cases[0].bits}_memmap' if cache_dir else 'png',
                       'skipped_cases': dataset.skipped_cases}), flush=True)
     return dataset
 

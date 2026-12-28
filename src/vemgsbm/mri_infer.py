@@ -223,6 +223,22 @@ def _check_observations(mean, case, reader, model, device, xy_tiled):
         raise ValueError("Expected a normalized finite V6 observation tolerance")
     h, w = case.lr_shape
 
+    if getattr(model, "whole_plane", False):
+        if xy_tiled:
+            raise ValueError("Public data consistency requires full XY planes")
+        # Audit the *stored* bounded reconstruction in float64. Clipping after
+        # the finite projection loop can leave residuals. Report their full size.
+        a = model.observation.analysis.detach().double().cpu()
+        observed = (a @ torch.from_numpy(np.asarray(mean)).double() @ a.T).clamp(0, 1).numpy()
+        difference = np.abs(observed - np.stack([reader(z) for z in range(len(case.lq))]))
+        if not np.isfinite(difference).all():
+            raise RuntimeError("Nonfinite public observation residual")
+        peak = float(difference.max())
+        return dict(observation_blocks=difference.size, observation_tolerance=tolerance,
+                    observation_roundoff=_OBSERVATION_ROUNDOFF, observation_max_abs_error=peak,
+                    observation_max_excess=max(0., peak - tolerance),
+                    observation_mean_abs_error=float(difference.mean()), observation_reprojected_slices=0)
+
     def errors(plane, low):
         # Check independently of the model's FP32 pooling implementation.
         pooled = plane.reshape(h, 4, w, 4).mean(axis=(1, 3), dtype=np.float64)

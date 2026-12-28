@@ -122,6 +122,10 @@ def make_model(cfg):
     sampling = cfg['sampling']
     if is_v6(cfg):
         from .mri_v6 import GeometricFlowSR25D
+        if model.get('observation_model', 'box4') != 'box4':
+            # Preserve FP32 in the resampling matrices. Convolution kernels
+            # and the BF16 backbone continue to use tensor cores.
+            torch.backends.cuda.matmul.allow_tf32 = False
         model_type = GeometricFlowSR25D
     elif architecture == 'IsoHATBridge25D':
         model_type = hybrid.IsoHATBridge25D

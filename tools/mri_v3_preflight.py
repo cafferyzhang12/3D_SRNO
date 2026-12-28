@@ -82,7 +82,8 @@ def prepare_config(config, inventory, scratch, run_dir, weights, geometry):
             raise ValueError(f'The inventory must identify accessible absolute {split} roots')
         if root is not None:
             for key in ('root_lq', 'root_hq'):
-                relative = Path(cfg['data'][split][key]).relative_to('data/MRI_SR')
+                prefix = root if cfg.get('benchmark') else Path('data/MRI_SR')
+                relative = Path(cfg['data'][split][key]).relative_to(prefix)
                 if Path(data[split][key]).resolve() != (root / relative).resolve():
                     raise ValueError(f'{split}.{key} inventory path differs from MRI_DATA_ROOT/{relative}')
     cfg.update(data=data, run_dir=str(run_dir))
@@ -471,7 +472,10 @@ def preflight(args):
     if local_fit:
         if args.geometry.resolve() != scratch/'train_geometry.pt':
             raise ValueError('The new TRAIN fit belongs in the run scratch directory')
-        if is_flow(cfg) and not Path(cfg['train']['initial_ema']).is_file():
+        if cfg.get('benchmark'):
+            if cfg['train'].get('initial_ema') or not cfg['benchmark'].get('inventory_sha256'):
+                raise ValueError('Public benchmarks require scratch training and a locked inventory')
+        elif is_flow(cfg) and not Path(cfg['train']['initial_ema']).is_file():
             raise FileNotFoundError(cfg['train']['initial_ema'])
         fit_config = scratch/'fit.yaml'
         fit_config.write_text(yaml.safe_dump(cfg,sort_keys=False),encoding='utf-8')
@@ -581,8 +585,11 @@ def progressive_preflight(cfg,scratch,devices,trial):
         train, second = cfg['train'], cfg['train']['stage2']
         preferred = ((train['batch_size'], cfg['model']['gradient_checkpointing']),
                      (second['batch_size'], second['gradient_checkpointing']))
+        fallbacks = FLOW_FALLBACKS
+        if cfg.get('benchmark'):
+            fallbacks = (((24, 4), (16, 4), (12, 4), (8, 4)),) * 2
         plan_candidates = [[first, *(p for p in smaller if p[0] < first[0])]
-                           for first, smaller in zip(preferred, FLOW_FALLBACKS, strict=True)]
+                           for first, smaller in zip(preferred, fallbacks, strict=True)]
     for stage,candidates in enumerate(plan_candidates,1):
         eager = []
         if not main_only:

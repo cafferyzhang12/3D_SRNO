@@ -1,4 +1,4 @@
-"""Pack exactly the indexed TRAIN MRI PNG pairs into an immutable uint8 memmap."""
+"""Pack indexed TRAIN MRI PNGs into an immutable uint8 or uint16 memmap."""
 
 import argparse
 import json
@@ -9,28 +9,30 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from vemgsbm.mri_data import (TRAIN_MEMMAP_FILES, _load_train_memmap, _read_raw,
+from vemgsbm.mri_data import (TRAIN_MEMMAP_DTYPES, _load_train_memmap, _read_raw,
                               _train_memmap_manifest, read_plane)
 from vemgsbm.mri_inventory import load_inventory
 from vemgsbm.runtime import project_path, read_config
 
 
 def _pack_case(task):
-    case, record, staging = task
+    case, manifest, staging = task
+    record = manifest["cases"][case.id]
+    dtype = TRAIN_MEMMAP_DTYPES[case.bits]
     for kind, paths in (("lr", case.lq), ("hr", case.hq)):
         shape = tuple(record[kind + "_shape"])
-        volume = np.empty((record["count"], *shape), dtype=np.uint8)
+        volume = np.empty((record["count"], *shape), dtype=dtype)
         for position, path in enumerate(paths):
             raw, bits = _read_raw(path, case.channel_policy)
-            if bits != 8 or raw.shape != shape:
+            if bits != case.bits or raw.shape != shape:
                 raise ValueError(f"MRI PNG shape or bit depth changed after indexing: {path}")
             volume[position] = raw
-        if case.normalization_offset != 0 or case.normalization_scale != 255:
+        if case.normalization_offset != 0 or case.normalization_scale != np.iinfo(dtype).max:
             extrema = np.array([volume.min(), volume.max()], dtype=np.float32)
             extrema = (extrema - case.normalization_offset) / case.normalization_scale
             if not np.isfinite(extrema).all() or extrema.min() < 0 or extrema.max() > 1:
                 raise ValueError(f"TRAIN memmap normalization exceeds [0, 1] for {case.id}/{kind}")
-        with (staging / TRAIN_MEMMAP_FILES[kind]).open("r+b", buffering=0) as stream:
+        with (staging / manifest["files"][kind]).open("r+b", buffering=0) as stream:
             stream.seek(record[kind + "_offset"])
             volume.tofile(stream)
 
@@ -51,8 +53,8 @@ def verify_memmap(cases, directory, sample_count):
                 # Keep this mapping local so it is released before publishing the cache.
                 shape = (record["count"], *record[kind + "_shape"])
                 offset = record[kind + "_offset"]
-                mapping = np.memmap(directory / TRAIN_MEMMAP_FILES[kind], mode="r", dtype=np.uint8,
-                                    offset=offset, shape=shape)
+                mapping = np.memmap(directory / manifest["files"][kind], mode="r",
+                                    dtype=TRAIN_MEMMAP_DTYPES[case.bits], offset=offset, shape=shape)
                 decoded = read_plane(paths[position], case.normalization_scale, case.normalization_offset,
                                      case.channel_policy, case.bits)
                 packed = (mapping[position].astype(np.float32) - case.normalization_offset) / case.normalization_scale
@@ -79,16 +81,15 @@ def pack_train_memmap(cases, directory, workers=6, verify_slices=128, *, verify_
     directory.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{directory.name}-", dir=directory.parent) as temporary:
         staging = Path(temporary)
-        for kind, filename in TRAIN_MEMMAP_FILES.items():
+        for kind, filename in manifest["files"].items():
             with (staging / filename).open("wb") as stream:
                 stream.truncate(manifest["sizes"][kind])
-        records = manifest["cases"]
-        jobs = ((case, records[case.id], staging) for case in cases)
+        jobs = ((case, manifest, staging) for case in cases)
         with ThreadPoolExecutor(max_workers=workers) as executor:
             for completed, _ in enumerate(executor.map(_pack_case, jobs), start=1):
                 if completed == 1 or completed % 100 == 0 or completed == len(cases):
                     print(json.dumps({"packed_cases": completed, "total_cases": len(cases)}), flush=True)
-        for filename in TRAIN_MEMMAP_FILES.values():
+        for filename in manifest["files"].values():
             with (staging / filename).open("r+b") as stream:
                 os.fsync(stream.fileno())
         with (staging / "manifest.json").open("w", encoding="utf-8") as stream:
