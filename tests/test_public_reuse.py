@@ -18,6 +18,7 @@ from vemgsbm.runtime import fingerprint
 
 
 BASE = Path(__file__).resolve().parents[1]/'configs/mri_v6_geometric_flow.yaml'
+PYRAMID = BASE.with_name('mri_ixi_pyramid.yaml')
 
 
 @pytest.fixture
@@ -83,6 +84,71 @@ def test_reuse_frozen_inventory_and_prepare_fresh_geometry(frozen):
     train, _, _, identity = training_data(cfg, dev, return_base=False)
     assert {row['split'] for row in identity} == {'train', 'val'}
     assert train[0]['hr'].shape == (1, 7, 256, 256)
+
+
+def test_pyramid_reuses_original_cache_but_compares_with_detail(frozen):
+    with pytest.raises(ValueError, match='detail transport run'):
+        reuse(**dict(frozen, recipe=PYRAMID), profile='pyramid')
+    detail_run = frozen['run']
+    detail = reuse(**frozen)
+    (detail_run/'formal.yaml').write_text(yaml.safe_dump(detail))
+    (detail_run/'history.json').write_text('{}')
+    run, scratch = detail_run.parent/'pyramid', detail_run.parent/'pyramid_scratch'
+    args = dict(previous=detail_run, run=run, scratch=scratch, recipe=PYRAMID)
+    with pytest.raises(ValueError, match='Missing previous report'):
+        reuse(**args, profile='pyramid')
+    (detail_run/'test').mkdir()
+    (detail_run/'test/test.json').write_text('{}')
+    main(['--profile', 'pyramid'] + [part for k, path in args.items() for part in ('--' + k, str(path))])
+    cfg = prepare_config(scratch/'public.yaml', scratch/'dev.json.gz', scratch, run, run,
+                         scratch/'train_geometry.pt')
+    changes = yaml.safe_load(PYRAMID.read_bytes())
+    assert cfg['data'] == detail['data']
+    assert Path(cfg['data']['memmap_dir']) == frozen['previous']/'train_cache'
+    assert cfg['benchmark'] == detail['benchmark']
+    assert cfg['train']['geometry_cache'] == str(scratch/'train_geometry.pt')
+    assert not {'initial_ema', 'initial_sha256'} & cfg['train'].keys()
+    assert cfg['train']['epochs'] == cfg['train']['schedule_epochs'] == changes['train']['epochs']
+    assert cfg['train']['stage2']['epochs'] == changes['train']['stage2']['epochs']
+    assert cfg['train']['ema_decay'] == changes['train']['ema_decay']
+    assert cfg['train']['stage2']['learning_rate'] == changes['train']['stage2']['learning_rate']
+    assert cfg['model']['detail_transport'] is cfg['model']['pyramid_transport'] is True
+    assert cfg['geometry']['slabs_per_case'] == changes['geometry']['slabs_per_case']
+    assert cfg['detail_loss'] == {**detail['detail_loss'], **changes['detail_loss']}
+    assert (run/'full_inventory.json.gz').read_bytes() == (frozen['previous']/'full_inventory.json.gz').read_bytes()
+    with gzip.open(scratch/'trainval_inventory.json.gz') as stream:
+        assert set(json.load(stream)['splits']) == {'train', 'val'}
+
+
+@pytest.mark.parametrize('field,value', [
+    ('model.pyramid_transport', 1), ('model.flow_width', 1.5), ('geometry.slabs_per_case', 0),
+    ('train.epochs', True), ('train.schedule_epochs', 0), ('train.stage2.epochs', 1.5),
+    ('train.learning_rate', 0.), ('train.ema_decay', 1.), ('train.flow_lr_multiplier', -1.),
+    ('train.initial_ema', 'old.pt'), ('train.selection_metric', 'psnr'), ('data.scale', 2),
+    ('detail_loss.tissue_nmse', 0.), ('detail_loss.z_nmse', float('inf')),
+])
+def test_pyramid_recipe_checks_schedule_and_preserves_protocol(field, value):
+    changes = yaml.safe_load(PYRAMID.read_bytes())
+    keys = field.split('.')
+    target = changes
+    for key in keys[:-1]:
+        target = target.setdefault(key, {})
+    target[keys[-1]] = value
+    with pytest.raises(ValueError):
+        apply_recipe({}, changes, profile='pyramid')
+
+
+def test_pyramid_profile_requires_explicit_opt_in():
+    changes = yaml.safe_load(PYRAMID.read_bytes())
+    with pytest.raises(ValueError, match='profile'):
+        apply_recipe({}, changes, profile='detail')
+    with pytest.raises(ValueError, match='profile'):
+        apply_recipe({}, {'model': {'detail_transport': True}}, profile='pyramid')
+    with pytest.raises(ValueError, match='profile'):
+        apply_recipe(changes, {'model': {'detail_transport': True}}, profile='detail')
+    del changes['model']['detail_transport']
+    with pytest.raises(ValueError, match='requires detail'):
+        apply_recipe({}, changes)
 
 
 @pytest.mark.parametrize('changes', [

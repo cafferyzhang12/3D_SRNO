@@ -108,7 +108,7 @@ class MidpointCorrection(nn.Module):
         return geo.mobility * (2 * torch.tanh(v / 2))
 
 
-def edge_terms(prediction, target, scale):
+def edge_terms(prediction, target, scale, *, return_nonedge=False):
     """Strong foreground gradients per HR slice, using the evaluation Sobel stencil."""
     h, w = target.shape[-2:]
     with torch.autocast(target.device.type, enabled=False):
@@ -132,11 +132,17 @@ def edge_terms(prediction, target, scale):
             rank = last.float() * .9
             lo, hi = rank.floor().long(), rank.ceil().long()
             threshold = top.gather(1, last-lo).lerp(top.gather(1, last-hi), rank-lo)
-            mask = (valid & (mag > 0) & (mag >= threshold)).reshape_as(ref)
+            # Cancellation of equal values in an FP32 Sobel convolution can
+            # leave tiny positive magnitudes even for a constant plane. One
+            # genuine uint16 step after the 1/8 stencil is about 1.9e-6.
+            floor = 1.e-7 if return_nonedge else 0.
+            mask = (valid & (mag > floor) & (mag >= threshold)).reshape_as(ref)
         # Penalize signed normal/tangent errors, not large gradient energy
         # itself. A reversed edge must never score as an exact reconstruction.
         count = mask.sum().clamp_min(1)
         edge_nmse = ((pred-ref).square()*mask).sum() / (count*scale.square())
         grad_error = (gradient(pred)-truth).square().sum(1, keepdim=True)
         edge_gradient = (grad_error*mask).sum() / ((energy*mask).sum()+count*1.e-4)
+        if return_nonedge:
+            return edge_nmse, edge_gradient, (fg & ~mask).reshape_as(target)
         return edge_nmse, edge_gradient

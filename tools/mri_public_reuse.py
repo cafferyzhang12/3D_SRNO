@@ -29,11 +29,22 @@ RECIPE_KEYS = {
     'loss': LOSS_KEYS,
     'train': {'stage2': {'loss': LOSS_KEYS}},
 }
+PYRAMID_RECIPE_KEYS = {
+    **RECIPE_KEYS,
+    'model': RECIPE_KEYS['model'] | {'pyramid_transport', 'flow_width'},
+    'geometry': RECIPE_KEYS['geometry'] | {'slabs_per_case'},
+    'detail_loss': RECIPE_KEYS['detail_loss'] | {'tissue_nmse', 'z_nmse'},
+    'train': {
+        'epochs': None, 'schedule_epochs': None, 'learning_rate': None,
+        'flow_lr_multiplier': None, 'ema_decay': None,
+        'stage2': {'epochs': None, 'learning_rate': None, 'loss': LOSS_KEYS},
+    },
+}
 DEV = ('train', 'val')
 SPLITS = (*DEV, 'test')
 
 
-def apply_recipe(cfg, changes, allowed=RECIPE_KEYS, prefix=''):
+def _merge_recipe(cfg, changes, allowed, prefix=''):
     """Merge individual numeric leaves. Never replace an entire config section."""
     if not isinstance(changes, dict) or not changes:
         raise ValueError(f'Expected a nonempty recipe mapping at {prefix or "root"}')
@@ -41,17 +52,34 @@ def apply_recipe(cfg, changes, allowed=RECIPE_KEYS, prefix=''):
         path = prefix + str(key)
         if key not in allowed:
             raise ValueError(f'Forbidden recipe key: {path}')
-        if isinstance(allowed, dict):
-            apply_recipe(cfg.setdefault(key, {}), value, allowed[key], path + '.')
-        elif key == 'detail_transport':
+        if isinstance(allowed, dict) and allowed[key] is not None:
+            _merge_recipe(cfg.setdefault(key, {}), value, allowed[key], path + '.')
+        elif key in {'detail_transport', 'pyramid_transport'}:
             if value is not True:
-                raise ValueError('model.detail_transport must be true')
+                raise ValueError(f'{path} must be true')
             cfg[key] = True
         else:
             if (type(value) not in (float, int) or not math.isfinite(value) or value < 0
-                    or key == 'edge_fraction' and value > 1):
+                    or key == 'edge_fraction' and value > 1
+                    or key in {'epochs', 'schedule_epochs', 'flow_width', 'slabs_per_case'}
+                    and (type(value) is not int or value < 1)
+                    or key in {'learning_rate', 'flow_lr_multiplier', 'tissue_nmse', 'z_nmse'} and value == 0
+                    or key == 'ema_decay' and value >= 1):
                 raise ValueError(f'Invalid recipe value for {path}')
             cfg[key] = value
+
+
+def apply_recipe(cfg, changes, *, profile=None):
+    """Only a pyramid recipe may change the architecture width or training schedule."""
+    model = changes.get('model') if isinstance(changes, dict) else None
+    pyramid = isinstance(model, dict) and model.get('pyramid_transport') is True
+    if not pyramid and cfg.get('model', {}).get('pyramid_transport'):
+        raise ValueError('A pyramid configuration requires explicit pyramid profile opt-in')
+    if profile is not None and profile != ('pyramid' if pyramid else 'detail'):
+        raise ValueError('Recipe does not match the requested public profile')
+    _merge_recipe(cfg, changes, PYRAMID_RECIPE_KEYS if pyramid else RECIPE_KEYS)
+    if pyramid and cfg['model'].get('detail_transport') is not True:
+        raise ValueError('Pyramid transport requires detail transport')
 
 
 def check_protocol(cfg, protocol, cohorts, compressed):
@@ -100,7 +128,7 @@ def check_protocol(cfg, protocol, cohorts, compressed):
     return {key: full['splits'][key] for key in DEV}
 
 
-def reuse(previous, run, scratch, recipe):
+def reuse(previous, run, scratch, recipe, profile=None):
     previous, run, scratch = previous.resolve(strict=True), run.resolve(), scratch.resolve()
     geometry = scratch/'train_geometry.pt'
     if len({previous, run, scratch}) != 3:
@@ -126,12 +154,26 @@ def reuse(previous, run, scratch, recipe):
         train.pop(key, None)
     train['geometry_cache'] = str(geometry)
     cfg['run_dir'] = str(run)
-    apply_recipe(cfg, yaml.safe_load(recipe.read_bytes()))
+    previous_detail = cfg['model'].get('detail_transport') is True
+    apply_recipe(cfg, yaml.safe_load(recipe.read_bytes()), profile=profile)
+    if cfg['model'].get('pyramid_transport'):
+        if not previous_detail:
+            raise ValueError('Expected a completed IXI detail transport run as the comparison')
+        # Confirm availability only. TEST values must never affect training.
+        for name in ('history.json', 'test/test.json'):
+            path = previous/name
+            if not path.is_file() or not path.stat().st_size:
+                raise ValueError(f'Missing previous report: {name}')
     validate_config(cfg)
 
     # Recheck PNG headers and file fingerprints on TRAIN/VAL only. Verify the
     # original packed layout and a deterministic sample without repacking.
     data = cfg['data']
+    if os.environ.get('MRI_V3_PROJECT_ROOT'):
+        owner = Path(os.environ['MRI_DATA_ROOT']).name
+        expected = Path(os.environ['MRI_V3_PROJECT_ROOT'])/'tmp'/owner/'train_cache'
+        if Path(data['memmap_dir']) != expected:
+            raise ValueError('Original TRAIN cache path differs from project data owner')
     cases = index_mri_data(data)
     for key, rows in splits.items():
         if [(c.id, c.fingerprint) for c in cases[key]] != [(r['id'], r['fingerprint']) for r in rows]:
@@ -158,6 +200,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ('previous', 'run', 'scratch', 'recipe'):
         parser.add_argument('--' + key, type=Path, required=True)
+    parser.add_argument('--profile', choices=('detail', 'pyramid'))
     reuse(**vars(parser.parse_args(argv)))
 
 

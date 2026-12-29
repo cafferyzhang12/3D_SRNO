@@ -1,0 +1,27 @@
+# Reuse the IXI detail run's locked protocol and data only. Fresh weights.
+model:
+  detail_transport: true
+  pyramid_transport: true
+  flow_width: 64
+geometry:
+  slabs_per_case: 3
+  edge_fraction: 0.5
+detail_loss:
+  tissue_nmse: 0.012
+  z_nmse: 0.025
+loss:
+  normalized_mse: 0.12
+  texture_ssim: 0.19
+  texture_contrast: 0.04
+train:
+  epochs: 16
+  schedule_epochs: 16
+  learning_rate: 0.00015
+  ema_decay: 0.9985
+  stage2:
+    epochs: 8
+    learning_rate: 0.000035
+    loss:
+      normalized_mse: 0.14
+      texture_ssim: 0.21
+      texture_contrast: 0.045

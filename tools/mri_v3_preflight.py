@@ -34,6 +34,11 @@ DETAIL_CANDIDATES = (
     ((12, 3), (8, 2), (8, 4), (4, 4)),
 )
 FLOW_FALLBACKS = (((32, 3), (24, 4), (16, 4)), ((8, 2), (6, 4), (4, 4)))
+# Keep the IXI optimizer batch fixed. Only the number of LR groups whose
+# activations are recomputed changes. Pixel refinement stays checkpointed.
+PYRAMID_CANDIDATES = (((32, 2), (32, 3), (32, 4)), ((32, 1), (32, 2), (32, 3), (32, 4)))
+PYRAMID_PROBE_HEADROOM = 10 * GIB
+PYRAMID_TERMS = ('tissue_nmse', 'z_nmse', 'pyramid_gain')
 FLOW_TERMS = ('loss', 'flow_matching', 'hf_nmse', 'mean_nmse', 'curvature_rms',
               'velocity_rms', 'dc_violation', 'gate_mean', 'uncertainty_loss',
               'start_residual_rms_ratio')
@@ -176,16 +181,19 @@ def flow_bank_diagnostics(bank, case_count):
     return summary
 
 
-def flow_measurements(terms, *, final):
+def flow_measurements(terms, *, final, pyramid=False):
     import torch
 
+    if pyramid and not all(key in terms for key in PYRAMID_TERMS):
+        raise RuntimeError('Missing pyramid supervision or gain')
     values = torch.stack([value.detach().reshape(()) for value in terms.values()]).float().tolist()
     checks = dict(zip(terms, values, strict=True))
     if (not all(math.isfinite(value) for value in values)
             or not 0 <= checks['dc_violation'] <= 2.e-5
+            or pyramid and min(checks['tissue_nmse'], checks['z_nmse']) < 0
             or final and min(checks['curvature_rms'], checks['velocity_rms']) <= 0):
         raise RuntimeError(f'Invalid geometric flow supervision: {checks}')
-    if 'bounded_lr_mae' in checks:
+    if pyramid or 'bounded_lr_mae' in checks:
         return checks
     return {key: checks[key] for key in FLOW_TERMS}
 
@@ -199,8 +207,11 @@ def gradient_norms(groups, *, flow, final):
         if flow and len(grads) != sum(p.requires_grad for p in group):
             raise RuntimeError(f'Missing trainable parameter gradients in {name}')
         norms[name] = float(torch.stack(grads).norm()) if grads else 0.
+    required = ('chart', 'flow', 'refinement')
+    if 'pyramid' in groups:
+        required += ('pyramid', 'corrector')
     if flow and (not all(math.isfinite(value) for value in norms.values())
-                 or final and min(norms[key] for key in ('chart', 'flow', 'refinement')) <= 0):
+                 or final and min(norms[key] for key in required) <= 0):
         raise RuntimeError(f'Invalid geometric flow gradients: {norms}')
     return norms
 
@@ -268,6 +279,7 @@ def rank_trial(args):
         cfg = training_stage_config(root_config,args.stage) if 'stage2' in root_config['train'] else root_config
         settings = cfg['train']
         flow = is_flow(cfg)
+        pyramid = cfg['model'].get('pyramid_transport', False)
         stage_names = FLOW_STAGES if flow else STAGES
         main_only = settings.get('main_only', False)
         if main_only and (args.quality or not args.compiled):
@@ -333,6 +345,9 @@ def rank_trial(args):
                 if model.detail_transport:
                     groups['corrector'] = list(model.flow.corrector.parameters())
                     extra = set(groups['corrector'])
+                    if pyramid:
+                        groups['pyramid'] = list(model.flow.pyramid.parameters())
+                        extra.update(groups['pyramid'])
                     groups['flow'] = [p for p in groups['flow'] if p not in extra]
             else:
                 timer.wrap(model, 'decode_prediction', 'pixel_refinement', stack)
@@ -364,7 +379,7 @@ def rank_trial(args):
                 with torch.autocast('cuda', dtype=torch.bfloat16):
                     terms = wrapped(lr, hr, batch['id'])
                 if flow:
-                    flow_values = flow_measurements(terms, final=index == steps-1)
+                    flow_values = flow_measurements(terms, final=index == steps-1, pyramid=pyramid)
                 elif not torch.isfinite(terms['loss']):
                     raise FloatingPointError('Nonfinite preflight loss')
                 with timer.mark('backward'):
@@ -576,6 +591,7 @@ def preflight(args):
 def progressive_preflight(cfg,scratch,devices,trial):
     selected = copy.deepcopy(cfg)
     flow = is_flow(cfg)
+    pyramid = flow and cfg['model'].get('pyramid_transport', False)
     main_only = cfg['train'].get('main_only',False)
     world = required_gpus(cfg)
     if len(devices) != world:
@@ -587,7 +603,12 @@ def progressive_preflight(cfg,scratch,devices,trial):
                        else PROGRESSIVE_CANDIDATES)
     if cfg['model'].get('detail_bridge'):
         plan_candidates = DETAIL_CANDIDATES
-    if flow:
+    if pyramid:
+        train = cfg['train']
+        if train.get('accumulation_steps', 1) != 1 or train['stage2'].get('accumulation_steps', 1) != 1:
+            raise ValueError('Pyramid preflight requires one optimizer update per global batch of 96')
+        plan_candidates = PYRAMID_CANDIDATES
+    elif flow:
         train, second = cfg['train'], cfg['train']['stage2']
         preferred = ((train['batch_size'], cfg['model']['gradient_checkpointing']),
                      (second['batch_size'], second['gradient_checkpointing']))
@@ -613,7 +634,7 @@ def progressive_preflight(cfg,scratch,devices,trial):
             _,row = result
             if flow and row['peak_reserved'] > PEAK_LIMIT:
                 continue
-            if row['validation_smoke'] is not None:
+            if not flow and row['validation_smoke'] is not None:
                 val_seconds = row['validation_smoke']['seconds']
                 validation_smoke = row['validation_smoke']
             if row['peak_reserved'] <= PEAK_LIMIT:
@@ -622,12 +643,30 @@ def progressive_preflight(cfg,scratch,devices,trial):
                     break
         if not compiled:
             raise RuntimeError(f'No compiled {world}-rank candidate completed stage {stage} under 68 GiB')
-        if flow and stage == 1 and not validation_smoke:
-            raise RuntimeError('Geometric flow requires whole-VAL smoke on the selected first stage')
-        maximum = max(row['patches_per_second'] for row in compiled)
-        in_target = [row for row in compiled if row['peak_reserved'] >= 60*GIB
-                     and row['patches_per_second'] >= .98*maximum]
-        chosen = max(in_target or compiled,key=lambda row:row['patches_per_second'])
+        if flow and stage == 1:
+            # The sole accepted stage-1 trial must have passed VAL with the
+            # same weights, graph and reservation, even after an OOM retry.
+            validation_smoke = compiled[0]['validation_smoke']
+            if not validation_smoke:
+                raise RuntimeError('Geometric flow requires whole-VAL smoke on the selected first stage')
+            val_seconds = validation_smoke['seconds']
+        if pyramid:
+            # The shorter second stage may fit all encoder activations. Allow
+            # one extra compile only with clear headroom on every rank. An
+            # OOM or a slower uncheckpointed encoder keeps the proven plan.
+            first = compiled[0]
+            if (stage == 2 and first['checkpointing'] == 1
+                    and first['peak_reserved'] <= PEAK_LIMIT - PYRAMID_PROBE_HEADROOM):
+                result = trial(first['batch_size'], 'refinement_only', 's2_ddp_refinement_only',
+                               stage=2, measure_val=False)
+                if result is not None and result[1]['peak_reserved'] <= PEAK_LIMIT:
+                    compiled.append(result[1])
+            chosen = max(compiled, key=lambda row: row['patches_per_second'])
+        else:
+            maximum = max(row['patches_per_second'] for row in compiled)
+            in_target = [row for row in compiled if row['peak_reserved'] >= 60*GIB
+                         and row['patches_per_second'] >= .98*maximum]
+            chosen = max(in_target or compiled,key=lambda row:row['patches_per_second'])
         if stage==1:
             plan = selected['train']
             selected['model']['gradient_checkpointing'] = chosen['checkpointing']

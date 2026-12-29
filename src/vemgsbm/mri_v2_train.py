@@ -193,7 +193,41 @@ def geometry_contract(cfg, digest):
             from .detail_transport import DetailObservation
             contract.update(detail_transport='steered_midpoint_v1',
                             bounded_iterations=DetailObservation.iterations)
+        if cfg['model'].get('pyramid_transport'):
+            contract.update(slab_sampling='stratified_depth_v1',
+                            geometry=dict(cfg['geometry']),
+                            patch=list(cfg['train'].get('patch_size', cfg['data']['patch_size'])))
     return contract
+
+
+def _stratified_geometry_slabs(dataset, slabs_per_case, seed):
+    """Choose one real, contiguous TRAIN slab wholly inside each depth stratum."""
+    if dataset.split != 'train' or type(slabs_per_case) is not int or slabs_per_case < 2:
+        raise ValueError('Stratified calibration requires multiple slabs per TRAIN case')
+    if len({case.id.casefold() for case in dataset.cases}) != len(dataset.cases):
+        raise ValueError('Duplicate TRAIN case in stratified calibration')
+
+    # Reuse the paired dataset's PNG and memmap readers. Each entry in this
+    # private view has just one legal start, so worker RNG cannot move a slab.
+    view = copy.copy(dataset)
+    view.augment = False
+    view.samples_per_epoch, view.samples_per_volume = None, 1
+    view.cases, view._windows = [], []
+    depth = dataset.patch_size[0]
+    pairs = zip(dataset.cases, dataset._windows, strict=True)
+    for case, starts in sorted(pairs, key=lambda pair: pair[0].id):
+        rng = random.Random(f'{seed}:{case.id}')
+        length = len(case.indices)
+        for i in range(slabs_per_case):
+            first = i * length // slabs_per_case
+            stop = (i + 1) * length // slabs_per_case
+            valid = [z for z in starts if first <= z and z + depth <= stop]
+            if not valid:
+                raise ValueError(f'No contiguous TRAIN slab of depth {depth} in {case.id} [{first}, {stop})')
+            view.cases.append(case)
+            view._windows.append([rng.choice(valid)])
+    view.set_epoch(0)
+    return view
 
 
 @torch.no_grad()
@@ -207,14 +241,17 @@ def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
     if lr_dim not in (1,9):
         raise ValueError('IsoHAT TRAIN geometry expects one or nine raw LR router features')
     generator = torch.Generator().manual_seed(seed)
-    loader = DataLoader(dataset,batch_size=8,shuffle=False,num_workers=cfg['train'].get('workers',6),
+    flow = is_v6(cfg)
+    pyramid = flow and cfg['model'].get('pyramid_transport', False)
+    samples = (_stratified_geometry_slabs(dataset, cfg['geometry']['slabs_per_case'], seed)
+               if pyramid else dataset)
+    loader = DataLoader(samples,batch_size=8,shuffle=False,num_workers=cfg['train'].get('workers',6),
                         pin_memory=device.type=='cuda',generator=torch.Generator().manual_seed(seed))
     total = torch.zeros(16,device=device,dtype=torch.float64)
     squared = torch.zeros_like(total)
     phase_sum, phase_squared = total.new_zeros(()), total.new_zeros(())
     is_phase = cfg['model'].get('state_codec','pixel_unshuffle') == 'pixel_unshuffle'
     use_atlas = bool(cfg.get('atlas_weight',0.))
-    flow = is_v6(cfg)
     patches, lows, case_ids = [], [], []
     count = processed = 0
     model.eval()
@@ -235,6 +272,7 @@ def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
             phase_squared += physical.square().sum()
         count += coeff.numel()//16
         if flow:
+            # Preserve the original site budget and edge fraction per slab.
             sites = cfg['geometry']['sites_per_case']
             if model.detail_transport:
                 from .detail_transport import geometry_sites
@@ -250,8 +288,8 @@ def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
             lows.append(_site_rows(lr,locations,int(lr_dim==9)).flatten(0,1).cpu())
             case_ids.extend(case for case in item['id'] for _ in range(locations.shape[1]))
         processed += len(lr)
-        if processed % 104 == 8 or processed == len(dataset):
-            print(json.dumps({'TRAIN_bank_patches':processed,'total':len(dataset)}),flush=True)
+        if processed % 104 == 8 or processed == len(samples):
+            print(json.dumps({'TRAIN_bank_patches':processed,'total':len(samples)}),flush=True)
     if not count:
         raise ValueError('No usable TRAIN patches for geometry')
     mean = total/count
@@ -279,6 +317,8 @@ def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
         else:
             report = fit_observation_v6(dataset, max_cases=cfg['geometry']['calibration_cases'], seed=seed)
         chart, diagnostics = fit_frame(torch.cat(patches), stats, model.chart.dim, seed)
+        if pyramid:
+            diagnostics['sampled_slab_count'] = stats['sampled_slab_count'] = processed
         stats.update(chart, observation_tolerance=report['tolerance'])
         model.set_band_statistics(stats)
         return dict(statistics=stats, jetatlas=None, manifest=digest, contract=contract,
@@ -739,6 +779,7 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                             for key in (*cfg['flow_loss'], *cfg.get('detail_loss', ()),
                                         'curvature_rms', 'velocity_rms', 'gate_mean', 'bounded_lr_mae',
                                         'bounded_lr_peak', 'transport_nmse_gain', 'midpoint_endpoint_nmse',
+                                        'pyramid_gain', 'bounded_midpoint_mse', 'bounded_step_gain',
                                         'dc_violation', 'start_residual_rms_ratio', 'normalized_mse',
                                         'texture_ssim', 'texture_contrast'):
                                 if key in terms:

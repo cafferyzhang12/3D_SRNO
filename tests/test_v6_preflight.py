@@ -106,6 +106,85 @@ def test_gate_does_not_publish_on_failure(tmp_path):
     assert not (tmp_path / 'formal.yaml').exists() and not (tmp_path / 'selected.json').exists()
 
 
+def pyramid_config():
+    cfg = config()
+    cfg['benchmark'] = dict(name='ixi_t2')
+    cfg['model'].update(detail_transport=True, pyramid_transport=True, flow_width=64)
+    cfg['train'].update(epochs=16, schedule_epochs=16, samples_per_epoch=73728, val_every_epochs=4)
+    cfg['train']['stage2'].update(epochs=8, patch_size=[5, 256, 256], batch_size=32,
+                                  gradient_checkpointing=3, refinement_chunk=8)
+    return cfg
+
+
+@pytest.mark.parametrize('first,second,expected', [
+    ([(2, 68)], [(1, 59)], (2, 1)),  # near target, no extra compile
+    ([(2, 66)], [(1, 58), ('refinement_only', 68)], (2, 'refinement_only')),
+    ([(2, 66)], [(1, 55), ('refinement_only', 69)], (2, 1)),
+    ([(2, 65)], [(1, 54), ('refinement_only', None)], (2, 1)),
+    ([(2, 65)], [(1, 54), ('refinement_only', 64)], (2, 1)),  # slower despite fitting
+    ([(2, 69), (3, 56)], [(1, None), (2, 57)], (3, 2)),
+    ([(2, None), (3, 60)], [(1, 69), (2, None), (3, 44)], (3, 3)),
+    ([(2, None), (3, 69), (4, 62)], [(1, 69), (2, None), (3, 70), (4, 52)], (4, 4)),
+])
+def test_pyramid_checkpoint_search_keeps_batch_and_selected_val(tmp_path, monkeypatch, first, second, expected):
+    monkeypatch.setenv('SLURM_JOB_ID', '1234')
+    cfg = pyramid_config()
+    calls = []
+    probes = [(stage, mode, reserved) for stage, sequence in enumerate((first, second), 1)
+              for mode, reserved in sequence]
+
+    def trial(batch, mode, tag, device=None, *, stage, measure_val):
+        assert device is None and batch == 32 and measure_val == (stage == 1)
+        expected_stage, expected_mode, reserved = probes[len(calls)]
+        assert (stage, mode) == (expected_stage, expected_mode)
+        assert tag not in calls
+        calls.append(tag)
+        if reserved is None:
+            return None
+        ms = 1000
+        if mode == 'refinement_only':
+            ms = 1100 if reserved == 64 else 900
+        # Deliberately provide VAL even if its peak disqualifies a trial.
+        smoke = dict(seconds=400+mode, slice_count=11500) if measure_val else None
+        return cfg, dict(batch_size=batch, checkpointing=mode, wall_ms=ms, patches_per_second=96000/ms,
+                         peak_reserved=reserved*2**30, peak_allocated=(reserved-4)*2**30,
+                         validation_smoke=smoke)
+
+    PROBE['progressive_preflight'](cfg, tmp_path, DEVICES, trial)
+    assert len(calls) == len(probes)
+    profile = json.loads((tmp_path/'selected.json').read_bytes())
+    formal = (tmp_path/'formal.yaml').read_bytes()
+    selected = yaml.safe_load(formal)
+    train = selected['train']
+    assert profile['formal_sha256'] == hashlib.sha256(formal).hexdigest()
+    assert (selected['model']['gradient_checkpointing'], train['stage2']['gradient_checkpointing']) == expected
+    assert train['batch_size'] == train['stage2']['batch_size'] == 32
+    assert [stage['training_steps'] for stage in profile['stages']] == [12288, 3072]
+    assert profile['validation_count'] == 13 and profile['validation_seconds'] == 400+expected[0]
+    assert profile['validation_smoke'] == profile['stages'][0]['validation_smoke']
+    assert tuple(stage['checkpointing'] for stage in profile['stages']) == expected
+    for stage in profile['stages']:
+        assert all(c['peak_reserved'] <= 68*2**30 for c in stage['candidates'])
+        assert stage['patches_per_second'] == max(c['patches_per_second'] for c in stage['candidates'])
+
+
+def test_pyramid_gate_refuses_smaller_batches_or_accumulation(tmp_path):
+    cfg = pyramid_config()
+    attempts = []
+
+    def oom(batch, mode, tag, **kwargs):
+        attempts.append((batch, mode))
+        return None
+
+    with pytest.raises(RuntimeError, match='68 GiB'):
+        PROBE['progressive_preflight'](cfg, tmp_path, DEVICES, oom)
+    assert attempts == [(32, 2), (32, 3), (32, 4)]
+    cfg['train']['stage2']['accumulation_steps'] = 2
+    with pytest.raises(ValueError, match='optimizer update'):
+        PROBE['progressive_preflight'](cfg, tmp_path, DEVICES, oom)
+    assert not (tmp_path/'formal.yaml').exists() and not (tmp_path/'selected.json').exists()
+
+
 def test_flow_statistics_exclude_old_atlas_and_match_train_coverage():
     verify = PROBE['flow_bank_diagnostics']
     summary = dict(train_case_count=10, observation=dict(tolerance=0.))
@@ -143,6 +222,30 @@ def test_flow_gate_checks_dc_motion_and_every_parameter():
     groups['bridge_head'].append(torch.nn.Parameter(torch.ones(2)))
     with pytest.raises(RuntimeError, match='Missing'):
         norms(groups, flow=True, final=True)
+
+
+def test_pyramid_requires_distinct_active_gradients_and_records_signed_gain():
+    verify = PROBE['flow_measurements']
+    terms = {name: torch.tensor(1.) for name in PROBE['FLOW_TERMS']}
+    terms.update(dc_violation=torch.tensor(0.), tissue_nmse=torch.tensor(.5), z_nmse=torch.tensor(.25),
+                 pyramid_gain=torch.tensor(-.125))
+    values = verify(terms, final=True, pyramid=True)
+    assert (values['tissue_nmse'], values['z_nmse'], values['pyramid_gain']) == (.5, .25, -.125)
+    for key in ('tissue_nmse', 'z_nmse', 'pyramid_gain'):
+        with pytest.raises(RuntimeError, match='supervision'):
+            verify({k:v for k,v in terms.items() if k != key}, final=True, pyramid=True)
+        with pytest.raises(RuntimeError, match='supervision'):
+            verify({**terms, key: torch.tensor(float('nan'))}, final=True, pyramid=True)
+    norms = PROBE['gradient_norms']
+    groups = {k: [torch.nn.Parameter(torch.ones(1))] for k in
+              ('chart', 'flow', 'refinement', 'corrector', 'pyramid')}
+    sum(params[0].square().sum() for params in groups.values()).backward()
+    assert norms(groups, flow=True, final=True)['pyramid'] == 2.
+    for key in ('pyramid', 'corrector', 'flow'):
+        groups[key][0].grad.zero_()
+        with pytest.raises(RuntimeError, match='gradients'):
+            norms(groups, flow=True, final=True)
+        groups[key][0].grad.fill_(1.)
 
 
 @pytest.mark.parametrize('training_failed', [False, True])
