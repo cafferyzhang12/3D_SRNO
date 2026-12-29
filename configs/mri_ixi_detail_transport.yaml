@@ -1,0 +1,23 @@
+# Overrides only. Keep the frozen public IXI T2 split, budget and VAL selection.
+model:
+  detail_transport: true
+geometry:
+  edge_fraction: 0.5
+detail_loss:
+  edge_nmse: 0.002
+  edge_gradient: 0.04
+  correction: 0.025
+  range_penalty: 0.03
+flow_loss:
+  midpoint_nmse: 0.02
+  mean_nmse: 0.10
+loss:
+  normalized_mse: 0.11
+  texture_ssim: 0.19
+  texture_contrast: 0.035
+train:
+  stage2:
+    loss:
+      normalized_mse: 0.13
+      texture_ssim: 0.21
+      texture_contrast: 0.04

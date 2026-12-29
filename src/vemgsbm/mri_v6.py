@@ -22,6 +22,18 @@ def validate_flow(cfg):
     for key, minimum in [('calibration_cases', 2), ('sites_per_case', 1)]:
         if type(geometry.get(key)) is not int or geometry[key] < minimum:
             raise ValueError(f'Invalid geometry.{key}')
+    if model.get('detail_transport', False):
+        fraction = geometry.get('edge_fraction')
+        if (model['detail_transport'] is not True or model.get('observation_model') not in ('bicubic4', 'fourier4')
+                or not train.get('require_full_plane') or train.get('initial_ema')
+                or type(fraction) not in (int, float) or not 0 < fraction < 1):
+            raise ValueError('Detail transport needs full-plane observations, mixed TRAIN sites and a fresh run')
+        weights = cfg.get('detail_loss', {})
+        if set(weights) != {'edge_nmse', 'edge_gradient', 'correction', 'range_penalty'} or any(
+                type(w) not in (int, float) or not math.isfinite(w) or w <= 0 for w in weights.values()):
+            raise ValueError('Expected positive detail transport loss weights')
+    elif cfg.get('detail_loss') or geometry.get('edge_fraction'):
+        raise ValueError('Detail transport settings require model.detail_transport')
     losses = cfg.get('flow_loss', {})
     if set(losses) != {'flow_matching', 'hf_nmse', 'coarse_nmse', 'mean_nmse',
                        'midpoint_nmse', 'uncertainty_loss'} or any(
@@ -75,6 +87,7 @@ class LocalGeometry:
     rotations: tuple
     gain: torch.Tensor
     uncertainty: torch.Tensor
+    structure: torch.Tensor | None = None
 
     @property
     def mobility(self):
@@ -85,7 +98,7 @@ class LocalGeometry:
 class ConditionalChart(nn.Module):
     """R G2 G1 [z, n + B_y(z)] + mu_y. An exact, triangular inverse for any z."""
 
-    def __init__(self, channels, prior_width, width, dim):
+    def __init__(self, channels, prior_width, width, dim, detail_transport=False):
         super().__init__()
         self.dim = dim
         self.fine = nn.Conv3d(prior_width, width, 1)
@@ -101,16 +114,21 @@ class ConditionalChart(nn.Module):
         self.register_buffer('frame', torch.eye(15))
         self.register_buffer('form', torch.zeros(15-dim, len(i)))
         self.form_delta = nn.Parameter(torch.randn_like(self.form)*.0002)
+        if detail_transport:
+            self.structure_features = nn.Conv3d(8, width, 1, bias=False)
 
-    def forward(self, condition, features):
+    def forward(self, condition, features, structure=None):
         small = F.avg_pool3d(condition, (1, 2, 2), ceil_mode=True)
         multiscale = F.interpolate(self.coarse(small), size=features.shape[2:], mode='nearest')
-        context = self.fuse(multiscale + self.fine(features))
+        combined = multiscale + self.fine(features)
+        if structure is not None:
+            combined = combined + self.structure_features(structure)
+        context = self.fuse(combined)
         origin, angles, scales = self.local(context).float().split([15, 2*self.dim, 15], 1)
         angles = (.4 * angles.tanh()).chunk(2, 1)
         rotations = tuple((angle.cos(), angle.sin()) for angle in angles)
         return LocalGeometry(context, .35*origin.tanh(), rotations, 1+.6*scales.tanh(),
-                             self.uncertainty(context).float().sigmoid())
+                             self.uncertainty(context).float().sigmoid(), structure)
 
     def rotate(self, value, geo, inverse=False):
         d = self.dim
@@ -179,7 +197,7 @@ class GeometricFlowSR25D(IsoHATBridge25D):
     geometric_flow = True
 
     def __init__(self, dim=128, bridge_width=96, tangent_dim=6, flow_width=48, source_std=.18,
-                 observation_model='box4', observation_size=None, **kwargs):
+                 observation_model='box4', observation_size=None, detail_transport=False, **kwargs):
         super().__init__(dim=dim, bridge_width=bridge_width, **kwargs)
         if (type(tangent_dim) is not int or not 5 <= tangent_dim <= 7 or not 0 < source_std <= 1
                 or self.residual_correction or self.detail_bridge or self.solver != 'euler'
@@ -189,11 +207,18 @@ class GeometricFlowSR25D(IsoHATBridge25D):
         del self.state, self.time
         self.start_offset = nn.Parameter(torch.zeros(1, bridge_width, 1, 1, 1))
         self.start_mod = nn.Parameter(torch.zeros(1, bridge_width*2, 1, 1, 1))
-        self.chart = ConditionalChart(dim, bridge_width, flow_width, tangent_dim)
+        self.detail_transport = detail_transport
+        self.chart = ConditionalChart(dim, bridge_width, flow_width, tangent_dim, detail_transport)
         self.flow = Velocity(flow_width)
         self.source_std = source_std
         self.whole_plane = observation_model != 'box4'
-        if self.whole_plane:
+        if detail_transport:
+            from .detail_transport import DetailObservation, MidpointCorrection
+            if not self.whole_plane:
+                raise ValueError('Detail transport requires a public full-plane operator')
+            self.observation = DetailObservation(observation_model, observation_size)
+            self.flow.corrector = MidpointCorrection(flow_width)
+        elif self.whole_plane:
             from .public_observation import PlaneObservation
             self.observation = PlaneObservation(observation_model, observation_size)
         else:
@@ -247,7 +272,11 @@ class GeometricFlowSR25D(IsoHATBridge25D):
     def source(self, lr, base, condition):
         first, features = self(condition)
         prior = self.decode_prediction(first.float(), base, condition, bridge_features=features)
-        geo = self.chart(condition, features)
+        if self.detail_transport:
+            from .detail_transport import structure_field
+            geo = self.chart(condition, features, structure_field(lr, self.scale))
+        else:
+            geo = self.chart(condition, features)
         with torch.autocast(lr.device.type, enabled=False):
             # The prior is expressed in the *reference* frame, not the inverse
             # of the moving chart. Decoding cannot cancel the learned geometry.
@@ -264,7 +293,7 @@ class GeometricFlowSR25D(IsoHATBridge25D):
             dc = 4*(mean - self.observation.downsample(base))
             return Source(base, lr, raw, mean, dc, center, geo)
 
-    def lift(self, source, detail):
+    def lift(self, source, detail, *, feedback=False):
         # Each of the other 15 bands has exactly zero cell mean. Fixing this
         # one Haar coefficient constrains every state, including FM samples.
         with torch.autocast(detail.device.type, enabled=False):
@@ -275,6 +304,15 @@ class GeometricFlowSR25D(IsoHATBridge25D):
             b, c, z, h, w = source.dc.shape
             blocks = image.reshape(b, c, z, h, 4, w, 4)
             image = (blocks + .25*source.dc[..., :, None, :, None]).reshape_as(image)
+            if self.detail_transport:
+                delta = self.observation.lift_correction(image, source.lr)
+                lifted = image + delta
+                if feedback:
+                    # Signed DC displacement and range violation in all Haar
+                    # phases. This uses the actual intermediate state, LR only.
+                    change = self.atlas_codec.encode(lifted.clamp(0, 1)-image)/self.scale
+                    return lifted, change
+                return lifted
             if self.whole_plane:
                 return self.observation.project(image, source.lr)
             return image
@@ -287,14 +325,21 @@ class GeometricFlowSR25D(IsoHATBridge25D):
                             dtype=source.center.dtype, generator=generator)
         return source.center + self.source_std * source.geo.mobility * noise
 
-    def integrate(self, source, start):
+    def integrate(self, source, start, *, return_midpoint=False):
         t = start.new_zeros((len(start), 1, 1, 1, 1))
         initial, _ = self.chart.decode(start, source.geo)
         v0 = self.velocity(source, start, t, initial)
         mid = start + .5*v0
         middle, _ = self.chart.decode(mid, source.geo)
         v1 = self.velocity(source, mid, t+.5, middle)
+        if self.detail_transport:
+            midpoint, feedback = self.lift(source, middle, feedback=True)
+            v1 = v1 + self.flow.corrector(initial, middle, feedback, source.geo)
         detail, bend = self.chart.decode(mid + .5*v1, source.geo)
+        if return_midpoint:
+            if not self.detail_transport:
+                midpoint = self.lift(source, middle)
+            return detail, middle, bend, v0, v1, midpoint
         return detail, middle, bend, v0, v1
 
     @torch.no_grad()
@@ -310,8 +355,9 @@ class GeometricFlowSR25D(IsoHATBridge25D):
 def flow_objective(obj, lr, hr, base, condition):
     m = obj.model
     source = m.source(lr, base, condition)
-    detail, middle, bend, v0, v1 = m.integrate(source, source.center)
-    prediction = m.lift(source, detail)
+    detail, middle, bend, v0, v1, midpoint = m.integrate(source, source.center, return_midpoint=True)
+    lifted = m.lift(source, detail)
+    prediction = m.observation.project_bounded(lifted, lr) if m.detail_transport else lifted
     # Paired targets only enter supervision. Nothing in the deployed rollout
     # sees the HR endpoint, random time, or a teacher-forced intermediate.
     with torch.no_grad(), torch.autocast(lr.device.type, enabled=False):
@@ -324,22 +370,41 @@ def flow_objective(obj, lr, hr, base, condition):
         point = torch.lerp(start, endpoint, time)
         teacher_detail, _ = m.chart.decode(point, source.geo)
         target_velocity = endpoint-start
+        if m.detail_transport:
+            # The clean rollout starts at the prior, not the noisy FM draw.
+            half_target, _ = m.chart.decode(torch.lerp(source.center, endpoint, .5), source.geo)
+            remaining = endpoint - (source.center + .5*v0)
     velocity = m.flow(point-source.center.detach(), teacher_detail,
                       (source.mean.detach()-lr)/m.scale, source.geo, time)
     terms = obj.reconstruction(prediction, hr, residual_scale=m.state_std.flatten()[0])
     with torch.autocast(lr.device.type, enabled=False):
-        squared = (detail-target).square()
+        if m.detail_transport:
+            from .detail_transport import edge_terms
+            # Train on the same bounded image that goes into TEST metrics.
+            edge, signed = edge_terms(prediction, hr, m.scale)
+            terms.update(edge_nmse=edge, edge_gradient=signed,
+                         correction=F.smooth_l1_loss(.5*v1, remaining, beta=.25),
+                         range_penalty=((lifted-lifted.clamp(0, 1))/m.scale).square().mean())
+            terms['loss'] = terms['loss'] + sum(terms[k]*w for k,w in obj.cfg['detail_loss'].items())
+        scored_detail = m.details(prediction, base) if m.detail_transport else detail
+        squared = (scored_detail-target).square()
         mean_target = m.observation.linear(hr) if m.whole_plane else m.observation.downsample(hr)
         terms.update(flow_matching=(velocity-target_velocity).square().mean(),
                      uncertainty_loss=(source.geo.uncertainty-uncertainty_target).square().mean(),
                      hf_nmse=squared.mean(), coarse_nmse=squared[:, (0,3,4)].mean(),
-                     midpoint_nmse=(middle-target).square().mean(),
+                     midpoint_nmse=(middle-(half_target if m.detail_transport else target)).square().mean(),
                      mean_nmse=((source.raw_mean-mean_target)/m.scale).square().mean())
         terms['loss'] = terms['loss'] + sum(terms[k]*w for k,w in obj.cfg['flow_loss'].items())
     with torch.no_grad(), torch.autocast(lr.device.type, enabled=False):
         violation = torch.zeros((), device=lr.device)
-        for image in (m.lift(source, middle), prediction):
+        for image in (midpoint, lifted):
             violation = torch.maximum(violation, (m.observation.downsample(image)-lr).abs().amax())
+        if m.detail_transport:
+            measured = (m.observation.downsample(prediction)-lr).abs()
+            mid_error = (middle-target).square().mean()
+            terms.update(bounded_lr_mae=measured.mean(), bounded_lr_peak=measured.amax(),
+                         midpoint_endpoint_nmse=mid_error,
+                         transport_nmse_gain=mid_error-(detail-target).square().mean())
         terms.update(curvature_rms=bend.square().mean().sqrt(),
                      velocity_rms=(.5*(v0.square().mean()+v1.square().mean())).sqrt(),
                      gate_mean=source.geo.mobility.mean(),

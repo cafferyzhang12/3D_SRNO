@@ -189,6 +189,10 @@ def geometry_contract(cfg, digest):
                         geometry=cfg['geometry'], observation=cfg['model'].get('observation_model','box4_train_p95'))
         if 'observation_size' in cfg['model']:
             contract['observation_size'] = cfg['model']['observation_size']
+        if cfg['model'].get('detail_transport'):
+            from .detail_transport import DetailObservation
+            contract.update(detail_transport='steered_midpoint_v1',
+                            bounded_iterations=DetailObservation.iterations)
     return contract
 
 
@@ -232,7 +236,11 @@ def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
         count += coeff.numel()//16
         if flow:
             sites = cfg['geometry']['sites_per_case']
-            locations = torch.randint(math.prod(coeff.shape[2:]), (len(lr), sites), generator=generator)
+            if model.detail_transport:
+                from .detail_transport import geometry_sites
+                locations = geometry_sites(lr, sites, cfg['geometry']['edge_fraction'], generator)
+            else:
+                locations = torch.randint(math.prod(coeff.shape[2:]), (len(lr), sites), generator=generator)
             patches.append(_site_rows(coeff[:,1:], locations.to(device)).flatten(0,1).cpu())
         elif use_atlas:
             grid_sites = math.prod(coeff.shape[2:])
@@ -265,6 +273,9 @@ def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
         if model.whole_plane:
             report = dict(operator=model.observation.kind, tolerance=0.5/65535,
                           source='synthetic_uint16_rounding', bounded_projection='alternating_8')
+            if model.detail_transport:
+                report.update(bounded_projection=f'accelerated_{model.observation.iterations}',
+                              lift='cell_mean_right_inverse')
         else:
             report = fit_observation_v6(dataset, max_cases=cfg['geometry']['calibration_cases'], seed=seed)
         chart, diagnostics = fit_frame(torch.cat(patches), stats, model.chart.dim, seed)
@@ -342,7 +353,7 @@ def prepare_train_geometry(model, dataset, cfg, device, digest):
 
 @torch.no_grad()
 def validate(model, cases, cfg, context, directory, atlas=None, extractors=None, steps=None,
-             *, predictor_factory=None, slice_psnr=False):
+             *, predictor_factory=None, slice_psnr=False, on_scored_case=None):
     """Unchanged Hann inference, pooled SSE, equal slices, exact perceptual models."""
     from .mri_infer import _infer_case
     from .mri_perceptual import FeatureMoments, consume_case, frechet_distance, load_extractors
@@ -391,6 +402,8 @@ def validate(model, cases, cfg, context, directory, atlas=None, extractors=None,
                 try:
                     perceptual = consume_case(volume,case,paired,features,predicted,reference,
                         context.device,cfg['perceptual'].get('batch_size',8),observe=observe)
+                    if on_scored_case is not None:
+                        on_scored_case(case, volume)
                 finally:
                     volume._mmap.close()
                 totals += [row['squared_error_sum'],row['pixel_count'],
@@ -723,8 +736,11 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                         if 'jet_potential' in terms:
                             sample['jet_potential']=float(terms['jet_potential'].detach())
                         if is_v6(cfg):
-                            for key in (*cfg['flow_loss'], 'curvature_rms', 'velocity_rms', 'gate_mean',
-                                        'dc_violation', 'start_residual_rms_ratio', 'normalized_mse', 'texture_ssim'):
+                            for key in (*cfg['flow_loss'], *cfg.get('detail_loss', ()),
+                                        'curvature_rms', 'velocity_rms', 'gate_mean', 'bounded_lr_mae',
+                                        'bounded_lr_peak', 'transport_nmse_gain', 'midpoint_endpoint_nmse',
+                                        'dc_violation', 'start_residual_rms_ratio', 'normalized_mse',
+                                        'texture_ssim', 'texture_contrast'):
                                 if key in terms:
                                     sample[key] = float(terms[key].detach())
                         if 'start_residual' in terms:

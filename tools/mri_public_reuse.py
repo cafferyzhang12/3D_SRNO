@@ -1,0 +1,165 @@
+"""Prepare a fresh IXI T2 x4 run from the frozen public V6 data artifacts."""
+import argparse
+import gzip
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+
+import yaml
+
+from vemgsbm.datasets import index_mri_data
+from vemgsbm.mri_v2 import validate_config
+
+if __package__:
+    from .mri_pack_memmap import verify_memmap
+else:
+    from mri_pack_memmap import verify_memmap
+
+
+LOSS_KEYS = {'texture_contrast', 'texture_ssim', 'normalized_mse', 'grad_l1'}
+RECIPE_KEYS = {
+    'model': {'detail_transport'},
+    'geometry': {'edge_fraction'},
+    'detail_loss': {'edge_nmse', 'edge_gradient', 'correction', 'range_penalty'},
+    'flow_loss': {'flow_matching', 'uncertainty_loss', 'hf_nmse', 'coarse_nmse',
+                  'mean_nmse', 'midpoint_nmse'},
+    'loss': LOSS_KEYS,
+    'train': {'stage2': {'loss': LOSS_KEYS}},
+}
+DEV = ('train', 'val')
+SPLITS = (*DEV, 'test')
+
+
+def apply_recipe(cfg, changes, allowed=RECIPE_KEYS, prefix=''):
+    """Merge individual numeric leaves. Never replace an entire config section."""
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError(f'Expected a nonempty recipe mapping at {prefix or "root"}')
+    for key, value in changes.items():
+        path = prefix + str(key)
+        if key not in allowed:
+            raise ValueError(f'Forbidden recipe key: {path}')
+        if isinstance(allowed, dict):
+            apply_recipe(cfg.setdefault(key, {}), value, allowed[key], path + '.')
+        elif key == 'detail_transport':
+            if value is not True:
+                raise ValueError('model.detail_transport must be true')
+            cfg[key] = True
+        else:
+            if (type(value) not in (float, int) or not math.isfinite(value) or value < 0
+                    or key == 'edge_fraction' and value > 1):
+                raise ValueError(f'Invalid recipe value for {path}')
+            cfg[key] = value
+
+
+def check_protocol(cfg, protocol, cohorts, compressed):
+    """Verify the operator and subject assignment using metadata only."""
+    data, model, train = cfg['data'], cfg['model'], cfg['train']
+    benchmark = dict(name='ixi_t2', protocol_version=1, split_seed=train['seed'],
+                     inventory_sha256=hashlib.sha256(compressed).hexdigest())
+    if cfg['benchmark'] != benchmark or any(protocol.get(k) != v for k, v in benchmark.items()):
+        raise ValueError('Benchmark, protocol or full inventory SHA-256 mismatch')
+    if (protocol['observation'] != 'bicubic4' or protocol['hr_width'] != 256
+            or protocol['lr_width'] != 64 or protocol['normalization'] != 'retained volume min-max'
+            or protocol['preprocessing'] != ['N4ITK', 'SynthStrip v1', 'central 100 axial slices']
+            or not all(re.fullmatch('[0-9a-f]{64}', protocol.get(key) or '')
+                       for key in ('source_sha256', 'synthstrip_sha256'))
+            or model['architecture'] != 'GeometricFlowSR25D' or model['observation_model'] != 'bicubic4'
+            or model['observation_size'] != 256 or not train.get('require_full_plane')
+            or cfg['evaluation']['patch_size'] != [5, 256, 256]
+            or train['stage2']['patch_size'] != [5, 256, 256]):
+        raise ValueError('Expected the full-plane IXI T2 x4 V6 protocol')
+    full = json.loads(gzip.decompress(compressed))
+    if (full['version'] != 1 or 'test' not in full['data']
+            or data != {k: v for k, v in full['data'].items() if k != 'test'}
+            or data['kind'] != 'paired_mri_png' or data['patch_size'] != [7, 256, 256]
+            or data['normalization_scale'] != 65535 or data['normalization_offset'] != 0
+            or data.get('debug_case_limit') is not None or data['augment'] is not True
+            or any(set(groups) != set(SPLITS) for groups in (cohorts, full['splits'], protocol['splits']))):
+        raise ValueError('Full inventory and development data contract differ')
+    root = Path(os.environ['MRI_DATA_ROOT']).resolve(strict=True)
+    seen = set()
+    for split in SPLITS:
+        if full['data'][split] != {f'root_{kind}': str(root/split/kind) for kind in ('lq', 'hq')}:
+            raise ValueError(f'{split} roots differ from MRI_DATA_ROOT')
+        rows, assignment = full['splits'][split], cohorts[split]
+        ids = {row['id'] for row in rows}
+        summary = protocol['splits'][split]
+        if (not ids or seen & ids or len(ids) != len(rows) or len(ids) != len(assignment)
+                or ids != {row['id'] for row in assignment}
+                or any(row['id'] != row['subject_id'] or row['subject_source'] != 'ixi_id'
+                       or row['shape'] != [100, 256, 256] for row in assignment)
+                or any(row['bits'] != 16 or row['scale'] != 4 or row['lr_shape'] != [64, 64]
+                       or len(row['lq']) != 100 or len(row['hq']) != 100 for row in rows)
+                or summary['cases'] != len(ids) or summary['subjects_or_scan_groups'] != len(ids)
+                or summary['slices'] != 100 * len(ids)):
+            raise ValueError(f'Inconsistent or overlapping {split} cohort')
+        seen.update(ids)
+    return {key: full['splits'][key] for key in DEV}
+
+
+def reuse(previous, run, scratch, recipe):
+    previous, run, scratch = previous.resolve(strict=True), run.resolve(), scratch.resolve()
+    geometry = scratch/'train_geometry.pt'
+    if len({previous, run, scratch}) != 3:
+        raise ValueError('Expected separate previous, run and scratch directories')
+    names = ('full_inventory.json.gz', 'protocol.json', 'cohorts.json')
+    for path in (geometry, scratch/'public.yaml', scratch/'dev.json.gz', run/'formal.yaml',
+                 run/'last.pt', run/'best.pt', *(run/name for name in names)):
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f'Refusing to overwrite or resume an existing run: {path}')
+
+    formal = (previous/'formal.yaml').read_bytes()
+    selected = previous/'selected.json'
+    if (selected.exists()
+            and json.loads(selected.read_bytes()).get('formal_sha256') != hashlib.sha256(formal).hexdigest()):
+        raise ValueError('Previous formal.yaml SHA-256 mismatch')
+    cfg = yaml.safe_load(formal)
+    artifacts = {name: (previous/name).read_bytes() for name in names}
+    splits = check_protocol(cfg, json.loads(artifacts['protocol.json']), json.loads(artifacts['cohorts.json']),
+                            artifacts['full_inventory.json.gz'])
+
+    train = cfg['train']
+    for key in ('initial_ema', 'initial_sha256'):
+        train.pop(key, None)
+    train['geometry_cache'] = str(geometry)
+    cfg['run_dir'] = str(run)
+    apply_recipe(cfg, yaml.safe_load(recipe.read_bytes()))
+    validate_config(cfg)
+
+    # Recheck PNG headers and file fingerprints on TRAIN/VAL only. Verify the
+    # original packed layout and a deterministic sample without repacking.
+    data = cfg['data']
+    cases = index_mri_data(data)
+    for key, rows in splits.items():
+        if [(c.id, c.fingerprint) for c in cases[key]] != [(r['id'], r['fingerprint']) for r in rows]:
+            raise ValueError(f'{key} PNG identity differs from the frozen inventory')
+    receipt = verify_memmap(cases['train'], Path(data['memmap_dir']), sample_count=128)
+    if receipt['manifest_sha256'] != train['memmap_manifest_sha256']:
+        raise ValueError('TRAIN memmap manifest SHA-256 mismatch')
+
+    run.mkdir(parents=True, exist_ok=True)
+    scratch.mkdir(parents=True, exist_ok=True)
+    # Copy the locked gzip bytes verbatim. Recompressing would change the digest.
+    for name, blob in artifacts.items():
+        with (run/name).open('xb') as stream:
+            stream.write(blob)
+    with gzip.open(scratch/'dev.json.gz', 'xt', encoding='utf-8', compresslevel=3) as stream:
+        json.dump(dict(version=1, data=data, splits=splits), stream, allow_nan=False, separators=(',', ':'))
+    with (scratch/'public.yaml').open('x', encoding='utf-8') as stream:
+        yaml.safe_dump(cfg, stream, sort_keys=False)
+    print(json.dumps(dict(inventory_sha256=cfg['benchmark']['inventory_sha256'], train_cache=receipt)), flush=True)
+    return cfg
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ('previous', 'run', 'scratch', 'recipe'):
+        parser.add_argument('--' + key, type=Path, required=True)
+    reuse(**vars(parser.parse_args(argv)))
+
+
+if __name__ == '__main__':
+    main()

@@ -185,6 +185,8 @@ def flow_measurements(terms, *, final):
             or not 0 <= checks['dc_violation'] <= 2.e-5
             or final and min(checks['curvature_rms'], checks['velocity_rms']) <= 0):
         raise RuntimeError(f'Invalid geometric flow supervision: {checks}')
+    if 'bounded_lr_mae' in checks:
+        return checks
     return {key: checks[key] for key in FLOW_TERMS}
 
 
@@ -328,6 +330,10 @@ def rank_trial(args):
                     module = getattr(model, name)
                     timer.wrap(module, 'forward', name, stack)
                     groups[name] = list(module.parameters())
+                if model.detail_transport:
+                    groups['corrector'] = list(model.flow.corrector.parameters())
+                    extra = set(groups['corrector'])
+                    groups['flow'] = [p for p in groups['flow'] if p not in extra]
             else:
                 timer.wrap(model, 'decode_prediction', 'pixel_refinement', stack)
                 timer.wrap(atlas, 'forward', 'jetatlas_regularizer', stack)

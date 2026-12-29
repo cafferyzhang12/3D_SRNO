@@ -116,6 +116,22 @@ def _summarize(metrics, records, cases):
                 perfect_slice_count=sum(r['perfect_slice_count'] for r in records))
 
 
+def save_central_slice(directory, case, volume):
+    """Archive one fixed index per subject after scoring, without an extra forward pass."""
+    import numpy as np
+    from vemgsbm.mri_data import read_plane
+
+    directory.mkdir(exist_ok=True, parents=True)
+    index = len(case.lq)//2
+    def load(path):
+        return read_plane(path, case.normalization_scale, case.normalization_offset,
+                          channel_policy=case.channel_policy, expected_bits=case.bits)
+    hr = load(case.hq[index])
+    sr = np.array(volume[index], copy=True)
+    np.savez_compressed(directory/(case.id+'.npz'), z=index, lr=load(case.lq[index]),
+                        sr=sr, hr=hr, error=sr-hr)
+
+
 def run(checkpoint, inventory, output, device='cuda'):
     context = initialize_distributed(device)
     try:
@@ -165,7 +181,14 @@ def run(checkpoint, inventory, output, device='cuda'):
         context.main_call(lambda: output.mkdir(parents=True, exist_ok=False))
         # validate distributes complete cases by rank stride, with no padding or repeated examples.
         ordered = sorted(cases, key=lambda c: len(c.stems), reverse=True)
-        metrics, records = validate(model, ordered, cfg, context, output, extractors=extractors, slice_psnr=True)
+        observer = None
+        if cfg['model'].get('detail_transport'):
+            from functools import partial
+            observer = partial(save_central_slice, output/'central_slices')
+            identity.update(detail_transport=True, bounded_iterations=model.observation.iterations,
+                            central_slices='Each case at retained index floor(depth/2), zero based')
+        metrics, records = validate(model, ordered, cfg, context, output, extractors=extractors,
+                                    slice_psnr=True, on_scored_case=observer)
         report = dict(**identity, metrics=_summarize(metrics, records, cases), cases=records)
         context.main_call(lambda: atomic_save(report, output / 'test.json', json_file=True))
         if context.is_main:

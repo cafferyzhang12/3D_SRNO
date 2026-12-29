@@ -41,6 +41,20 @@ bash scripts/submit_mri_public.sh fastmri_knee fastmri_knee_x4_01
 
 训练第 1 阶段 12 轮，每轮采样 73,728 个整幅片组，第 2 阶段 6 轮，每轮 36,864 个。每个数据集按其自身全部 VAL 的 SSIM 选 EMA，依次以更小的 LPIPS、FID 和更高的 PSNR 打破平局。只在训练结束后评估一次完整留出集。训练清单只含 TRAIN/VAL，完整清单由训练前的 SHA-256 锁定，测试前核对病例身份、切片数及文件元数据。
 
+### IXI T2 高频修正实验
+
+第三个参数指定已完成的 IXI 运行。下面的命令会创建新运行，复用锁定的病例、配对图和训练集缓存。提交前保留旧运行目录以及 `tmp/<旧运行名>/train_cache`。
+
+```bash
+bash scripts/submit_mri_public.sh ixi_t2 ixi_detail_01 ixi_t2_x4_a101e81
+```
+
+新运行以 `configs/mri_ixi_detail_transport.yaml` 覆盖旧配置，重新拟合训练集几何并从头训练，保持两阶段采样预算和验证选模规则。旧模型权重不参与训练。几何拟合的采样点一半均匀选取，一半按低分辨率梯度强度加权。根据低分辨率图的结构张量和二阶导数预测高频，在两次提升至高分辨率网格时只修正每个 4×4 块的均值，保留其余 15 个 Haar 系数。第一步学习路径中点，第二步读取实际中点、方向曲率及越界反馈，学习修正剩余误差。
+
+训练和推理都执行 24 次带加速的范围与观测交替校正。最后的范围限制可能改变高频并留下观测残差。训练记录 `bounded_lr_mae` 和 `bounded_lr_peak`，同时在最终重建上监督前景强边缘的强度与有向梯度、纹理结构和对比度。`transport_nmse_gain` 为正说明当前批次在最终范围校正前的高频坐标误差从中点到终点有所降低。它不能替代留出集指标。
+
+测试后，`test/central_slices/` 保存各病例中央切片，`test/comparison.json` 对相同协议和病例的两次结果做配对比较。病例级区间按受试者重采样。全图合并 PSNR 与病例平均 PSNR 的统计口径不同。测试比较只用于报告，不能回选权重。
+
 ## 结果阅读
 
 每次作业的 `runs/mri/v6/<run>/` 保存这些记录。
@@ -49,7 +63,7 @@ bash scripts/submit_mri_public.sh fastmri_knee fastmri_knee_x4_01
 - `selected.json` 与 `formal.yaml` 记录硬件预检、实际 batch 和训练超参数。预计小时数不含排队、准备和最终 TEST。
 - `history.json` 记录训练和验证。`best.pt` 为选中权重。`test/test.json` 保存 TEST 覆盖范围、指标及逐病例明细。
 - `psnr` 用全体像素的合并 MSE 计算。`mean_slice_psnr` 和 `case_macro_psnr` 分别逐片和逐例平均。SSIM 使用单位动态范围，报告切片均值和病例宏平均。背景像素包含在全图指标中。完全一致的切片单独计数，计算逐片 PSNR 时 MSE 下限为 1e-30。
-- 模型对整幅图使用与合成数据相同的可分离算子及其右逆，饱和 LR 使用单侧约束。最终输出执行八次范围裁剪和观测校正，最后一次裁剪可能留下误差。`observation_mean_abs_error`、`observation_max_abs_error` 在实际保存的重建图上复核。半个 16 位灰阶是量化参考，不代表对最终误差的硬上限。
+- 模型对整幅图使用与合成数据相同的可分离算子及其右逆，饱和 LR 使用单侧约束。原始配置执行八次范围裁剪和观测校正，最后一次裁剪可能留下误差。`observation_mean_abs_error`、`observation_max_abs_error` 在实际保存的重建图上复核。半个 16 位灰阶是量化参考，不代表对最终误差的硬上限。
 
 ## 数据及工具署名
 

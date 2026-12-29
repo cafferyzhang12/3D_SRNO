@@ -47,15 +47,18 @@ class PlaneObservation(nn.Module):
     def downsample(self, x):
         return self.linear(x).clamp(0, 1)
 
-    def project(self, x, lr):
+    def residual(self, x, lr):
         with torch.autocast(x.device.type, enabled=False):
             raw = self.linear(x)
             if raw.shape != lr.shape:
                 raise ValueError("Mismatched LR image dimensions")
             residual = lr.float() - raw
-            residual = torch.where(((lr == 0) & (raw <= 0)) | ((lr == 1) & (raw >= 1)),
-                                   0., residual)
-            return x.float() + self._apply_xy(self.right, residual)
+            return torch.where(((lr == 0) & (raw <= 0)) | ((lr == 1) & (raw >= 1)),
+                               0., residual)
+
+    def project(self, x, lr):
+        with torch.autocast(x.device.type, enabled=False):
+            return x.float() + self._apply_xy(self.right, self.residual(x, lr))
 
     @torch.no_grad()
     def project_bounded(self, x, lr, tolerance=None):

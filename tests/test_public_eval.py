@@ -194,12 +194,30 @@ def _rank(rank, rendezvous, study, output):
 
 
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason='CPU Gloo unavailable')
-def test_three_rank_uneven_shards_match_serial(study, tmp_path, monkeypatch):
+@pytest.mark.parametrize('transport', [False, True])
+def test_three_rank_uneven_shards_match_serial(study, tmp_path, monkeypatch, transport):
     entry = _entry()
     _surrogates(entry, monkeypatch)
+    if transport:
+        ck = load_checkpoint(study[0])
+        ck['config']['model']['detail_transport'] = True
+        model = make_model(ck['config'])
+        model.set_band_statistics(ck['band_statistics'])
+        ck['ema_model'] = model.state_dict()
+        torch.save(ck, study[0])
     serial = entry.run(*study, tmp_path / 'serial', 'cpu')
     output = tmp_path / 'three'
     torch.multiprocessing.spawn(_rank, args=((tmp_path / 'rendezvous').as_uri(), study, output), nprocs=3)
     distributed = json.loads((output / 'test.json').read_text())
     assert distributed['metrics'] == pytest.approx(serial['metrics'])
     assert distributed['cases'] == serial['cases']
+    if transport:
+        assert distributed['detail_transport']
+        assert len(list((output/'central_slices').glob('*.npz'))) == 4
+        for row in distributed['cases']:
+            path = Path('central_slices')/(row['case_id']+'.npz')
+            with np.load(output/path) as a, np.load(tmp_path/'serial'/path) as b:
+                assert a['z'] == row['slice_count']//2
+                np.testing.assert_array_equal(a['error'], a['sr']-a['hr'])
+                for k in ('sr', 'hr', 'lr'):
+                    np.testing.assert_array_equal(a[k], b[k])

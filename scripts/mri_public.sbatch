@@ -16,7 +16,11 @@ run="$MRI_V3_RUN_DIR"
 scratch="$MRI_V3_SCRATCH"
 [[ "$run" == "$PWD/runs/mri/v6/$RUN_ID" && "$scratch" == "$PWD/tmp/$RUN_ID" ]]
 [[ "$MRI_GPUS" == 3 && "$(git rev-parse HEAD)" == "$(<"$run/source_commit")" ]]
-if [[ ! -s "$scratch/public.yaml" ]]; then
+if [[ ! -s "$scratch/public.yaml" && -n "${MRI_PREVIOUS_RUN:-}" ]]; then
+    cp "$MRI_DETAIL_RECIPE" "$run/recipe.yaml"
+    "$GSBM_PYTHON" tools/mri_public_reuse.py --previous "$MRI_PREVIOUS_RUN" \
+        --run "$run" --scratch "$scratch" --recipe "$run/recipe.yaml"
+elif [[ ! -s "$scratch/public.yaml" ]]; then
     checksum=()
     if [[ "$MRI_BENCHMARK" == ixi_t2 ]]; then
         read -r sha _ < "$MRI_PUBLIC_RAW/IXI-T2.tar.sha256"
@@ -45,6 +49,10 @@ jq -e --slurpfile p "$run/protocol.json" '
 read -r digest _ < <(sha256sum "$run/formal.yaml")
 [[ "$digest" == "$(jq -r .formal_sha256 "$run/selected.json")" ]]
 jq '{projected_hours, validation_seconds, batches: [.stages[].batch_size]}' "$run/selected.json"
+if [[ -n "${MRI_PREVIOUS_RUN:-}" ]]; then
+    jq -e 'all(.stages[].ranks[]; .gradients[-1].corrector > 0 and
+        .losses[-1].bounded_lr_mae >= 0 and .losses[-1].edge_nmse > 0)' "$run/selected.json" >/dev/null
+fi
 resume=()
 [[ ! -f "$run/last.pt" ]] || resume=(--resume "$run/last.pt")
 echo "Starting formal three-GPU public training"
@@ -59,4 +67,7 @@ jq -e --slurpfile p "$run/protocol.json" '
     .inventory_sha256 == $p[0].inventory_sha256 and
     .metrics.slice_count == $p[0].splits.test.slices and
     .metrics.case_count == $p[0].splits.test.cases' "$run/test/test.json" >/dev/null
+if [[ -n "${MRI_PREVIOUS_RUN:-}" ]]; then
+    "$GSBM_PYTHON" tools/mri_public_report.py --previous "$MRI_PREVIOUS_RUN" --run "$run"
+fi
 echo "Completed public main-model training and TEST"
