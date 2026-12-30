@@ -13,6 +13,9 @@ SEED = 42
 COUNTS = ('slice_count', 'pixel_count', 'foreground_voxels', 'edge_voxels', 'haar_band_count')
 COHORT_ONLY = ('fid', 'textured_region_ssim', 'local_variance_ratio')
 MAXIMA = ('observation_max_abs_error', 'observation_max_excess')
+# HaarXY uses a Kronecker product. Axis indices 0, 1 and 2–3 are DC, coarse and fine.
+HAAR_GROUPS = dict(coarse=[1, 4, 5], fine=[2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+                   diagonal=[10, 11, 14, 15])
 
 
 def _read(path):
@@ -95,8 +98,15 @@ def _scores(rows, weights):
         observation_mean_abs_error=(weights @ (values('observation_mean_abs_error') * blocks)) / cells,
         haar_dc_mse=band_mse[:, 0], haar_high_frequency_mse=band_mse[:, 1:].mean(axis=1),
         haar_band_mse=band_mse)
+    for group, indices in HAAR_GROUPS.items():
+        result[f'haar_{group}_mse'] = band_mse[:, indices].mean(axis=1)
     ref = total('log_reference_energy')
     result['hfen'] = np.sqrt(total('log_error_energy') / np.where(ref > 0, ref, np.nan))
+    # Subtract per case before pooling to retain small background errors.
+    bg = values('pixel_count') - values('foreground_voxels')
+    bg_sse = np.maximum(values('squared_error_sum') - values('foreground_sse'), 0.)
+    bg_count = weights @ bg
+    result['background_mse'] = (weights @ np.where(bg > 0, bg_sse, 0.)) / np.where(bg_count > 0, bg_count, np.nan)
     fg, edge = total('foreground_voxels'), total('edge_voxels')
     fg_sse, edge_sse = total('foreground_sse'), total('edge_sse')
     for name, sse, count in [('foreground', fg_sse, fg), ('edge', edge_sse, edge),
@@ -173,6 +183,7 @@ def compare(previous, current, resamples=10000):
         changes[key] = dict(difference=candidate['metrics'][key] - baseline['metrics'][key], ci95=None)
     coverage = {k: sum(r[k] for r in left.values()) for k in COUNTS}
     coverage['nonedge_voxels'] = coverage['foreground_voxels'] - coverage['edge_voxels']
+    coverage['background_voxels'] = coverage['pixel_count'] - coverage['foreground_voxels']
     return dict(
         benchmark=old['benchmark'], inventory_sha256=old['inventory_sha256'],
         development_manifest_sha256=old['development_manifest_sha256'], test_fingerprint=old['test_fingerprint'],
@@ -182,9 +193,11 @@ def compare(previous, current, resamples=10000):
             psnr='dB from pooled voxel MSE with floor 1e-30. Case and slice means average dB.',
             ssim='SSIM and LPIPS are slice means. Case macro scores weight each subject equally.',
             regions='Voxel pooling. Foreground HR > 2/255. Edge is nonzero XY Sobel >= foreground p90 per slice. '
-                    'Nonedge excludes these edges from foreground.',
+                    'Nonedge excludes these edges from foreground. Background is outside foreground.',
             hfen='Square root of summed LoG residual energy divided by summed LoG reference energy.',
             haar_band_mse='4x4 XY Haar residual SSE per block in native band order, DC then 15 detail bands.',
+            haar_group_mse='Mean of pooled band MSEs at zero-based indices. Diagonal is a subset of fine.',
+            haar_groups=HAAR_GROUPS,
             difference='Run minus previous. Higher PSNR and SSIM, lower errors, HFEN and LPIPS count as better.',
             ci95='Paired subject bootstrap with pooling per draw, marginal percentile intervals.',
             unavailable='No interval for cohort-only FID, texture and variance or LR maxima. Empty regions and '

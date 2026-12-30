@@ -16,8 +16,8 @@ if [[ $# -ge 3 ]]; then
     if [[ $# == 3 ]]; then
         export MRI_PUBLIC_PROFILE=detail MRI_DETAIL_RECIPE="$PWD/configs/mri_ixi_detail_transport.yaml"
     else
-        [[ "$4" == pyramid ]]
-        export MRI_PUBLIC_PROFILE=pyramid MRI_DETAIL_RECIPE="$PWD/configs/mri_ixi_pyramid.yaml"
+        [[ "$4" == pyramid || "$4" == phase ]]
+        export MRI_PUBLIC_PROFILE="$4" MRI_DETAIL_RECIPE="$PWD/configs/mri_ixi_$4.yaml"
     fi
     for file in protocol.json full_inventory.json.gz cohorts.json formal.yaml history.json test/test.json; do
         [[ -s "$MRI_PREVIOUS_RUN/$file" ]] || { echo "Missing previous $file" >&2; exit 2; }

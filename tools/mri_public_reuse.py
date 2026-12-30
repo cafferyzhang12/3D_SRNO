@@ -40,6 +40,14 @@ PYRAMID_RECIPE_KEYS = {
         'stage2': {'epochs': None, 'learning_rate': None, 'loss': LOSS_KEYS},
     },
 }
+PHASE_LOSSES = {'fine_nmse', 'phase_gradient', 'texture_energy', 'dc_excess'}
+PHASE_RECIPE_KEYS = {
+    **PYRAMID_RECIPE_KEYS,
+    'model': PYRAMID_RECIPE_KEYS['model'] | {'phase_transport'},
+    'detail_loss': PYRAMID_RECIPE_KEYS['detail_loss'] | PHASE_LOSSES,
+}
+PROFILES = {'detail': RECIPE_KEYS, 'pyramid': PYRAMID_RECIPE_KEYS, 'phase': PHASE_RECIPE_KEYS}
+POSITIVE_KEYS = PHASE_LOSSES | {'learning_rate', 'flow_lr_multiplier', 'tissue_nmse', 'z_nmse'}
 DEV = ('train', 'val')
 SPLITS = (*DEV, 'test')
 
@@ -54,7 +62,7 @@ def _merge_recipe(cfg, changes, allowed, prefix=''):
             raise ValueError(f'Forbidden recipe key: {path}')
         if isinstance(allowed, dict) and allowed[key] is not None:
             _merge_recipe(cfg.setdefault(key, {}), value, allowed[key], path + '.')
-        elif key in {'detail_transport', 'pyramid_transport'}:
+        elif key in {'detail_transport', 'pyramid_transport', 'phase_transport'}:
             if value is not True:
                 raise ValueError(f'{path} must be true')
             cfg[key] = True
@@ -63,22 +71,29 @@ def _merge_recipe(cfg, changes, allowed, prefix=''):
                     or key == 'edge_fraction' and value > 1
                     or key in {'epochs', 'schedule_epochs', 'flow_width', 'slabs_per_case'}
                     and (type(value) is not int or value < 1)
-                    or key in {'learning_rate', 'flow_lr_multiplier', 'tissue_nmse', 'z_nmse'} and value == 0
+                    or key in POSITIVE_KEYS and value == 0
                     or key == 'ema_decay' and value >= 1):
                 raise ValueError(f'Invalid recipe value for {path}')
             cfg[key] = value
 
 
 def apply_recipe(cfg, changes, *, profile=None):
-    """Only a pyramid recipe may change the architecture width or training schedule."""
+    """Permit only overrides belonging to the most specific enabled profile."""
     model = changes.get('model') if isinstance(changes, dict) else None
+    phase = isinstance(model, dict) and model.get('phase_transport') is True
     pyramid = isinstance(model, dict) and model.get('pyramid_transport') is True
-    if not pyramid and cfg.get('model', {}).get('pyramid_transport'):
-        raise ValueError('A pyramid configuration requires explicit pyramid profile opt-in')
-    if profile is not None and profile != ('pyramid' if pyramid else 'detail'):
+    requested = 'phase' if phase else 'pyramid' if pyramid else 'detail'
+    inherited = cfg.get('model', {})
+    if (profile is not None and profile != requested
+            or inherited.get('phase_transport') and not phase
+            or inherited.get('pyramid_transport') and requested == 'detail'):
         raise ValueError('Recipe does not match the requested public profile')
-    _merge_recipe(cfg, changes, PYRAMID_RECIPE_KEYS if pyramid else RECIPE_KEYS)
-    if pyramid and cfg['model'].get('detail_transport') is not True:
+    _merge_recipe(cfg, changes, PROFILES[requested])
+    if phase and cfg['model'].get('pyramid_transport') is not True:
+        raise ValueError('Phase transport requires pyramid transport')
+    if phase and not PHASE_LOSSES <= changes.get('detail_loss', {}).keys():
+        raise ValueError('Phase transport requires all four phase loss weights')
+    if (pyramid or phase) and cfg['model'].get('detail_transport') is not True:
         raise ValueError('Pyramid transport requires detail transport')
 
 
@@ -155,8 +170,11 @@ def reuse(previous, run, scratch, recipe, profile=None):
     train['geometry_cache'] = str(geometry)
     cfg['run_dir'] = str(run)
     previous_detail = cfg['model'].get('detail_transport') is True
+    previous_pyramid = cfg['model'].get('pyramid_transport') is True and not cfg['model'].get('phase_transport')
     apply_recipe(cfg, yaml.safe_load(recipe.read_bytes()), profile=profile)
     if cfg['model'].get('pyramid_transport'):
+        if cfg['model'].get('phase_transport') and not previous_pyramid:
+            raise ValueError('Expected a completed IXI pyramid transport run as the comparison')
         if not previous_detail:
             raise ValueError('Expected a completed IXI detail transport run as the comparison')
         # Confirm availability only. TEST values must never affect training.
@@ -200,7 +218,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ('previous', 'run', 'scratch', 'recipe'):
         parser.add_argument('--' + key, type=Path, required=True)
-    parser.add_argument('--profile', choices=('detail', 'pyramid'))
+    parser.add_argument('--profile', choices=tuple(PROFILES))
     reuse(**vars(parser.parse_args(argv)))
 
 

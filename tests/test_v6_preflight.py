@@ -116,19 +116,28 @@ def pyramid_config():
     return cfg
 
 
-@pytest.mark.parametrize('first,second,expected', [
-    ([(2, 68)], [(1, 59)], (2, 1)),  # near target, no extra compile
-    ([(2, 66)], [(1, 58), ('refinement_only', 68)], (2, 'refinement_only')),
-    ([(2, 66)], [(1, 55), ('refinement_only', 69)], (2, 1)),
-    ([(2, 65)], [(1, 54), ('refinement_only', None)], (2, 1)),
-    ([(2, 65)], [(1, 54), ('refinement_only', 64)], (2, 1)),  # slower despite fitting
-    ([(2, 69), (3, 56)], [(1, None), (2, 57)], (3, 2)),
-    ([(2, None), (3, 60)], [(1, 69), (2, None), (3, 44)], (3, 3)),
-    ([(2, None), (3, 69), (4, 62)], [(1, 69), (2, None), (3, 70), (4, 52)], (4, 4)),
+@pytest.mark.parametrize('phase,first,second,expected', [
+    (False, [(2, 68)], [(1, 59)], (2, 1)),  # near target, no extra compile
+    (False, [(2, 66)], [(1, 58), ('refinement_only', 68)], (2, 'refinement_only')),
+    (False, [(2, 66)], [(1, 55), ('refinement_only', 69)], (2, 1)),
+    (False, [(2, 65)], [(1, 54), ('refinement_only', None)], (2, 1)),
+    (False, [(2, 65)], [(1, 54), ('refinement_only', 64)], (2, 1)),  # slower despite fitting
+    (False, [(2, 69), (3, 56)], [(1, None), (2, 57)], (3, 2)),
+    (False, [(2, None), (3, 60)], [(1, 69), (2, None), (3, 44)], (3, 3)),
+    (False, [(2, None), (3, 69), (4, 62)], [(1, 69), (2, None), (3, 70), (4, 52)], (4, 4)),
+    (True, [(2, 68)], [(1, 60)], (2, 1)),
+    (True, [(2, 69), (3, 61)], [(1, 59), ('refinement_only', 67)], (3, 'refinement_only')),
+    (True, [(2, None), (3, 63)], [(1, 59), ('refinement_only', None)], (3, 1)),
+    (True, [(2, 69), (3, None), (4, 59)], [(1, 59), ('refinement_only', 69)], (4, 1)),
+    (True, [(2, 70), (3, 63)], [(1, 58), ('refinement_only', 64)], (3, 1)),
+    (True, [(2, None), (3, 69), (4, None), (5, 61)],
+     [(1, 69), (2, None), (3, None), (4, 69), (5, None), (True, 49)], (5, True)),
 ])
-def test_pyramid_checkpoint_search_keeps_batch_and_selected_val(tmp_path, monkeypatch, first, second, expected):
+def test_pyramid_checkpoint_search_keeps_batch_and_selected_val(tmp_path, monkeypatch, phase, first, second, expected):
     monkeypatch.setenv('SLURM_JOB_ID', '1234')
     cfg = pyramid_config()
+    if phase:
+        cfg['model']['phase_transport'] = True
     calls = []
     probes = [(stage, mode, reserved) for stage, sequence in enumerate((first, second), 1)
               for mode, reserved in sequence]
@@ -137,6 +146,7 @@ def test_pyramid_checkpoint_search_keeps_batch_and_selected_val(tmp_path, monkey
         assert device is None and batch == 32 and measure_val == (stage == 1)
         expected_stage, expected_mode, reserved = probes[len(calls)]
         assert (stage, mode) == (expected_stage, expected_mode)
+        assert type(mode) is type(expected_mode)
         assert tag not in calls
         calls.append(tag)
         if reserved is None:
@@ -156,6 +166,8 @@ def test_pyramid_checkpoint_search_keeps_batch_and_selected_val(tmp_path, monkey
     formal = (tmp_path/'formal.yaml').read_bytes()
     selected = yaml.safe_load(formal)
     train = selected['train']
+    assert selected['model'].get('phase_transport', False) is phase
+    assert train['epochs'] + train['stage2']['epochs'] == 24
     assert profile['formal_sha256'] == hashlib.sha256(formal).hexdigest()
     assert (selected['model']['gradient_checkpointing'], train['stage2']['gradient_checkpointing']) == expected
     assert train['batch_size'] == train['stage2']['batch_size'] == 32
@@ -182,6 +194,27 @@ def test_pyramid_gate_refuses_smaller_batches_or_accumulation(tmp_path):
     cfg['train']['stage2']['accumulation_steps'] = 2
     with pytest.raises(ValueError, match='optimizer update'):
         PROBE['progressive_preflight'](cfg, tmp_path, DEVICES, oom)
+    assert not (tmp_path/'formal.yaml').exists() and not (tmp_path/'selected.json').exists()
+
+
+def test_phase_gate_rejects_invalid_profile_and_propagates_non_memory_errors(tmp_path):
+    cfg = config()
+    cfg['model']['phase_transport'] = True
+    with pytest.raises(ValueError, match='pyramid_transport'):
+        PROBE['required_gpus'](cfg)
+    cfg = pyramid_config()
+    cfg['model']['phase_transport'] = True
+    attempts = []
+
+    def trial(batch, mode, tag, **kwargs):
+        attempts.append((batch, mode))
+        if mode == 3:
+            raise RuntimeError('Missing phase supervision')
+        return None
+
+    with pytest.raises(RuntimeError, match='phase supervision'):
+        PROBE['progressive_preflight'](cfg, tmp_path, DEVICES, trial)
+    assert attempts == [(32, 2), (32, 3)]
     assert not (tmp_path/'formal.yaml').exists() and not (tmp_path/'selected.json').exists()
 
 
@@ -246,6 +279,56 @@ def test_pyramid_requires_distinct_active_gradients_and_records_signed_gain():
         with pytest.raises(RuntimeError, match='gradients'):
             norms(groups, flow=True, final=True)
         groups[key][0].grad.fill_(1.)
+
+
+def test_phase_measurements_require_finite_supervision_and_keep_pyramid_terms():
+    verify = PROBE['flow_measurements']
+    required = ('fine_nmse', 'phase_gradient', 'texture_energy', 'dc_excess')
+    terms = {key: torch.tensor(1.) for key in (*PROBE['FLOW_TERMS'], *PROBE['PYRAMID_TERMS'], *required)}
+    terms.update(dc_violation=torch.tensor(0.), phase_gradient=torch.tensor(0.),
+                 texture_energy=torch.tensor(0.), dc_excess=torch.tensor(0.))
+    assert verify(terms, final=True, pyramid=True, phase=True) == {k: float(v) for k, v in terms.items()}
+    for key in (*required, 'pyramid_gain'):
+        with pytest.raises(RuntimeError, match='supervision'):
+            verify({k:v for k,v in terms.items() if k != key}, final=False, phase=True)
+        with pytest.raises(RuntimeError, match='supervision'):
+            verify({**terms, key: torch.tensor(float('inf'))}, final=True, phase=True)
+    for key in required:
+        with pytest.raises(RuntimeError, match='supervision'):
+            verify({**terms, key: torch.tensor(0. if key == 'fine_nmse' else -1.)}, final=True, phase=True)
+
+
+def test_phase_gradient_cannot_mask_a_dead_parent_module():
+    model = torch.nn.Module()
+    model.detail_transport = True
+    model.flow = torch.nn.Linear(1, 1, bias=False)
+    model.flow.corrector = torch.nn.Linear(1, 1, bias=False)
+    model.flow.pyramid = torch.nn.Linear(1, 1, bias=False)
+    model.flow.pyramid.phase = torch.nn.Linear(1, 1, bias=False)
+    groups = PROBE['flow_parameter_groups'](model, pyramid=True, phase=True)
+    assert groups.keys() == {'flow', 'corrector', 'pyramid', 'phase'}
+    assert sum(map(len, groups.values())) == len(set(model.parameters())) == 4
+    assert groups['pyramid'][0] is model.flow.pyramid.weight
+    assert groups['phase'][0] is model.flow.pyramid.phase.weight
+    model.chart = torch.nn.Linear(1, 1, bias=False)
+    model.refinement = torch.nn.Linear(1, 1, bias=False)
+    groups.update(chart=[model.chart.weight], refinement=[model.refinement.weight])
+    sum(p.sum() for p in model.parameters()).backward()
+    verify = PROBE['gradient_norms']
+    assert verify(groups, flow=True, final=True) == dict.fromkeys(groups, 1.)
+    for key in ('flow', 'pyramid', 'phase'):
+        grad = groups[key][0].grad
+        grad.zero_()
+        assert verify(groups, flow=True, final=False)[key] == 0.
+        with pytest.raises(RuntimeError, match='gradients'):
+            verify(groups, flow=True, final=True)
+        grad.fill_(1.)
+    model.flow.pyramid.phase.weight.grad.fill_(float('nan'))
+    with pytest.raises(RuntimeError, match='gradients'):
+        verify(groups, flow=True, final=False)
+    model.flow.pyramid.phase.weight.grad = None
+    with pytest.raises(RuntimeError, match='Missing.*phase'):
+        verify(groups, flow=True, final=True)
 
 
 @pytest.mark.parametrize('training_failed', [False, True])

@@ -14,12 +14,13 @@ source scripts/mri_v3_cluster.sh
 mri_v3_environment
 run="$MRI_V3_RUN_DIR"
 scratch="$MRI_V3_SCRATCH"
+profile="${MRI_PUBLIC_PROFILE:-detail}"
 [[ "$run" == "$PWD/runs/mri/v6/$RUN_ID" && "$scratch" == "$PWD/tmp/$RUN_ID" ]]
 [[ "$MRI_GPUS" == 3 && "$(git rev-parse HEAD)" == "$(<"$run/source_commit")" ]]
 if [[ ! -s "$scratch/public.yaml" && -n "${MRI_PREVIOUS_RUN:-}" ]]; then
     cp "$MRI_DETAIL_RECIPE" "$run/recipe.yaml"
     "$GSBM_PYTHON" tools/mri_public_reuse.py --previous "$MRI_PREVIOUS_RUN" \
-        --run "$run" --scratch "$scratch" --recipe "$run/recipe.yaml" --profile "${MRI_PUBLIC_PROFILE:-detail}"
+        --run "$run" --scratch "$scratch" --recipe "$run/recipe.yaml" --profile "$profile"
 elif [[ ! -s "$scratch/public.yaml" ]]; then
     checksum=()
     if [[ "$MRI_BENCHMARK" == ixi_t2 ]]; then
@@ -52,10 +53,16 @@ jq '{projected_hours, validation_seconds, batches: [.stages[].batch_size]}' "$ru
 if [[ -n "${MRI_PREVIOUS_RUN:-}" ]]; then
     jq -e 'all(.stages[].ranks[]; .gradients[-1].corrector > 0 and
         .losses[-1].bounded_lr_mae >= 0 and .losses[-1].edge_nmse > 0)' "$run/selected.json" >/dev/null
-    if [[ "${MRI_PUBLIC_PROFILE:-detail}" == pyramid ]]; then
-        jq -e 'def positive: type == "number" and . > 0;
-            all(.stages[].ranks[]; (.gradients[-1].pyramid | positive) and
-                (.losses[-1].tissue_nmse | positive) and (.losses[-1].z_nmse | positive))' \
+    if [[ "$profile" == pyramid || "$profile" == phase ]]; then
+        jq -e --arg profile "$profile" '
+            def positive: type == "number" and . > 0;
+            def nonnegative: type == "number" and . >= 0;
+            all(.stages[].ranks[]; .gradients[-1] as $g | .losses[-1] as $l |
+                ($g.pyramid | positive) and ($l.tissue_nmse | positive) and ($l.z_nmse | positive) and
+                ($profile != "phase" or (
+                    ($g.phase | positive) and ($l.fine_nmse | positive) and
+                    ($l.phase_gradient | nonnegative) and ($l.texture_energy | nonnegative) and
+                    ($l.dc_excess | nonnegative))))' \
             "$run/selected.json" >/dev/null
     fi
 fi

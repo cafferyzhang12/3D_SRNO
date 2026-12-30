@@ -39,6 +39,9 @@ FLOW_FALLBACKS = (((32, 3), (24, 4), (16, 4)), ((8, 2), (6, 4), (4, 4)))
 PYRAMID_CANDIDATES = (((32, 2), (32, 3), (32, 4)), ((32, 1), (32, 2), (32, 3), (32, 4)))
 PYRAMID_PROBE_HEADROOM = 10 * GIB
 PYRAMID_TERMS = ('tissue_nmse', 'z_nmse', 'pyramid_gain')
+# Removing stage 2's last encoder checkpoint cost 7.7 GiB on the IXI pyramid.
+PHASE_PROBE_HEADROOM = 9 * GIB
+PHASE_TERMS = ('fine_nmse', 'phase_gradient', 'texture_energy', 'dc_excess')
 FLOW_TERMS = ('loss', 'flow_matching', 'hf_nmse', 'mean_nmse', 'curvature_rms',
               'velocity_rms', 'dc_violation', 'gate_mean', 'uncertainty_loss',
               'start_residual_rms_ratio')
@@ -50,6 +53,10 @@ def is_flow(cfg):
 
 
 def required_gpus(cfg):
+    phase = cfg['model'].get('phase_transport', False)
+    if (type(phase) is not bool
+            or phase and (not is_flow(cfg) or cfg['model'].get('pyramid_transport') is not True)):
+        raise ValueError('phase_transport requires geometric flow with pyramid_transport')
     if is_flow(cfg) and (not cfg['train'].get('main_only') or 'stage2' not in cfg['train']):
         raise ValueError('Geometric flow requires two-stage main-only training')
     return 3 if cfg['train'].get('main_only') else 4
@@ -181,21 +188,44 @@ def flow_bank_diagnostics(bank, case_count):
     return summary
 
 
-def flow_measurements(terms, *, final, pyramid=False):
+def flow_measurements(terms, *, final, pyramid=False, phase=False):
     import torch
 
+    pyramid = pyramid or phase
     if pyramid and not all(key in terms for key in PYRAMID_TERMS):
         raise RuntimeError('Missing pyramid supervision or gain')
+    if phase and (missing := [key for key in PHASE_TERMS if key not in terms]):
+        raise RuntimeError(f'Missing phase supervision: {missing}')
     values = torch.stack([value.detach().reshape(()) for value in terms.values()]).float().tolist()
     checks = dict(zip(terms, values, strict=True))
     if (not all(math.isfinite(value) for value in values)
             or not 0 <= checks['dc_violation'] <= 2.e-5
             or pyramid and min(checks['tissue_nmse'], checks['z_nmse']) < 0
+            or phase and min(checks[key] for key in PHASE_TERMS) < 0
+            or phase and final and checks['fine_nmse'] == 0
             or final and min(checks['curvature_rms'], checks['velocity_rms']) <= 0):
         raise RuntimeError(f'Invalid geometric flow supervision: {checks}')
     if pyramid or 'bounded_lr_mae' in checks:
         return checks
     return {key: checks[key] for key in FLOW_TERMS}
+
+
+def flow_parameter_groups(model, *, pyramid, phase):
+    # Assign nested parameters first to measure phase, pyramid and parent
+    # flow gradients independently on each rank.
+    modules = {}
+    if phase:
+        modules['phase'] = model.flow.pyramid.phase
+    if pyramid:
+        modules['pyramid'] = model.flow.pyramid
+    if model.detail_transport:
+        modules['corrector'] = model.flow.corrector
+    modules['flow'] = model.flow
+    groups, assigned = {}, set()
+    for name, module in modules.items():
+        groups[name] = [p for p in module.parameters() if p not in assigned]
+        assigned.update(groups[name])
+    return groups
 
 
 def gradient_norms(groups, *, flow, final):
@@ -210,6 +240,8 @@ def gradient_norms(groups, *, flow, final):
     required = ('chart', 'flow', 'refinement')
     if 'pyramid' in groups:
         required += ('pyramid', 'corrector')
+    if 'phase' in groups:
+        required += ('phase',)
     if flow and (not all(math.isfinite(value) for value in norms.values())
                  or final and min(norms[key] for key in required) <= 0):
         raise RuntimeError(f'Invalid geometric flow gradients: {norms}')
@@ -280,6 +312,7 @@ def rank_trial(args):
         settings = cfg['train']
         flow = is_flow(cfg)
         pyramid = cfg['model'].get('pyramid_transport', False)
+        phase = cfg['model'].get('phase_transport', False)
         stage_names = FLOW_STAGES if flow else STAGES
         main_only = settings.get('main_only', False)
         if main_only and (args.quality or not args.compiled):
@@ -339,16 +372,9 @@ def rank_trial(args):
             if flow:
                 timer.wrap(model.refinement, 'forward', 'pixel_refinement', stack)
                 for name in ('chart', 'flow'):
-                    module = getattr(model, name)
-                    timer.wrap(module, 'forward', name, stack)
-                    groups[name] = list(module.parameters())
-                if model.detail_transport:
-                    groups['corrector'] = list(model.flow.corrector.parameters())
-                    extra = set(groups['corrector'])
-                    if pyramid:
-                        groups['pyramid'] = list(model.flow.pyramid.parameters())
-                        extra.update(groups['pyramid'])
-                    groups['flow'] = [p for p in groups['flow'] if p not in extra]
+                    timer.wrap(getattr(model, name), 'forward', name, stack)
+                groups['chart'] = list(model.chart.parameters())
+                groups.update(flow_parameter_groups(model, pyramid=pyramid, phase=phase))
             else:
                 timer.wrap(model, 'decode_prediction', 'pixel_refinement', stack)
                 timer.wrap(atlas, 'forward', 'jetatlas_regularizer', stack)
@@ -379,7 +405,7 @@ def rank_trial(args):
                 with torch.autocast('cuda', dtype=torch.bfloat16):
                     terms = wrapped(lr, hr, batch['id'])
                 if flow:
-                    flow_values = flow_measurements(terms, final=index == steps-1, pyramid=pyramid)
+                    flow_values = flow_measurements(terms, final=index == steps-1, pyramid=pyramid, phase=phase)
                 elif not torch.isfinite(terms['loss']):
                     raise FloatingPointError('Nonfinite preflight loss')
                 with timer.mark('backward'):
@@ -592,6 +618,7 @@ def progressive_preflight(cfg,scratch,devices,trial):
     selected = copy.deepcopy(cfg)
     flow = is_flow(cfg)
     pyramid = flow and cfg['model'].get('pyramid_transport', False)
+    phase = cfg['model'].get('phase_transport', False)
     main_only = cfg['train'].get('main_only',False)
     world = required_gpus(cfg)
     if len(devices) != world:
@@ -608,6 +635,12 @@ def progressive_preflight(cfg,scratch,devices,trial):
         if train.get('accumulation_steps', 1) != 1 or train['stage2'].get('accumulation_steps', 1) != 1:
             raise ValueError('Pyramid preflight requires one optimizer update per global batch of 96')
         plan_candidates = PYRAMID_CANDIDATES
+        if phase:
+            # Keep the global batch at 96 even on OOM. The encoder accepts
+            # partial group counts as integers and full checkpointing as True.
+            groups = cfg['model'].get('groups', 6)
+            plan_candidates = tuple(tuple((32, mode) for mode in (*range(start, groups), True))
+                                    for start in (2, 1))
     elif flow:
         train, second = cfg['train'], cfg['train']['stage2']
         preferred = ((train['batch_size'], cfg['model']['gradient_checkpointing']),
@@ -655,8 +688,9 @@ def progressive_preflight(cfg,scratch,devices,trial):
             # one extra compile only with clear headroom on every rank. An
             # OOM or a slower uncheckpointed encoder keeps the proven plan.
             first = compiled[0]
-            if (stage == 2 and first['checkpointing'] == 1
-                    and first['peak_reserved'] <= PEAK_LIMIT - PYRAMID_PROBE_HEADROOM):
+            headroom = PHASE_PROBE_HEADROOM if phase else PYRAMID_PROBE_HEADROOM
+            if (stage == 2 and type(first['checkpointing']) is int and first['checkpointing'] == 1
+                    and first['peak_reserved'] <= PEAK_LIMIT - headroom):
                 result = trial(first['batch_size'], 'refinement_only', 's2_ddp_refinement_only',
                                stage=2, measure_val=False)
                 if result is not None and result[1]['peak_reserved'] <= PEAK_LIMIT:

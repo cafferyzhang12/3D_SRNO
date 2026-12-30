@@ -187,6 +187,9 @@ def run(checkpoint, inventory, output, device='cuda'):
             observer = partial(save_central_slice, output/'central_slices')
             identity.update(detail_transport=True, bounded_iterations=model.observation.iterations,
                             central_slices='Each case at retained index floor(depth/2), zero based')
+            if cfg['model'].get('phase_transport'):
+                identity.update(phase_transport=True, pyramid_transport=True,
+                                projection='guarded', phase_readout='overlapping_haar_null_update')
         metrics, records = validate(model, ordered, cfg, context, output, extractors=extractors,
                                     slice_psnr=True, on_scored_case=observer)
         report = dict(**identity, metrics=_summarize(metrics, records, cases), cases=records)

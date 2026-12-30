@@ -1,0 +1,10 @@
+# Inherit the completed IXI pyramid recipe, with the identical 16+8 epoch budget.
+model:
+  phase_transport: true
+detail_loss:
+  fine_nmse: 0.018
+  phase_gradient: 0.020
+  texture_energy: 0.012
+  dc_excess: 0.035
+train:
+  flow_lr_multiplier: 1.1

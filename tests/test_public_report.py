@@ -90,6 +90,8 @@ def test_cli_pools_before_pairing_and_resamples_whole_subjects(roots, monkeypatc
     assert scores['foreground_psnr'] == pytest.approx(-10*math.log10(1.2/16))
     assert scores['edge_psnr'] == pytest.approx(10.)
     assert scores['nonedge_mse'] == pytest.approx(.8/12)
+    assert report['coverage']['background_voxels'] == 48
+    assert scores['background_mse'] == pytest.approx(.4/48)
     assert scores['hfen'] == pytest.approx(.5)
     assert scores['haar_band_mse'] == pytest.approx([.1]+[.02]*15)
     assert scores['observation_mean_abs_error'] == pytest.approx(.0125)
@@ -99,9 +101,31 @@ def test_cli_pools_before_pairing_and_resamples_whole_subjects(roots, monkeypatc
         assert delta[key]['ci95'] == pytest.approx([-10*math.log10(1.25), 10*math.log10(2)])
     assert delta['ssim']['ci95'] == pytest.approx([-.015, .01])
     assert delta['lpips']['ci95'] == pytest.approx([-.005, .0075])
+    assert delta['background_mse']['difference'] == pytest.approx(.07/48)
+    assert delta['background_mse']['ci95'] == pytest.approx([-.02/12, .09/36])
     assert delta['lpips']['better_cases'] == delta['psnr']['worse_cases'] == 1
     assert delta['fid'] == {'difference': -2., 'ci95': None}
     assert delta['local_variance_ratio']['ci95'] is delta['textured_region_ssim']['ci95'] is None
+
+
+def test_haar_groups_pool_blocks_and_pair_lower_errors_as_gains(roots):
+    for root in roots:
+        path = root/'test'/'test.json'
+        report = json.loads(path.read_text(encoding='utf-8'))
+        for row in report['cases']:
+            # Distinct powers of two make each subset sum unique.
+            row['haar_band_sse'] = [row['squared_error_sum'] * 2**i / 65535 for i in range(16)]
+        _write(path, report)
+    report = run(*roots, resamples=100)
+    for group, indices in [('coarse', [1, 4, 5]), ('fine', [2, 3, *range(6, 16)]),
+                           ('diagonal', [10, 11, 14, 15])]:
+        scale = sum(2**i for i in indices) / (65535 * len(indices))
+        key = f'haar_{group}_mse'
+        assert report['previous']['metrics'][key] == pytest.approx(1.6 * scale / 4)
+        delta = report['run_minus_previous'][key]
+        assert delta['difference'] == pytest.approx(.28 * scale / 4)
+        assert delta['ci95'] == pytest.approx([-.08 * scale, .36 * scale / 3])
+        assert delta['better_cases'] == delta['worse_cases'] == 1
 
 
 @pytest.mark.parametrize('filename,change,match', [
@@ -131,15 +155,29 @@ def test_rejects_unpaired_or_partial_inputs(roots, filename, change, match):
     assert not (roots[1]/'test'/'comparison.json').exists()
 
 
+def test_background_excludes_empty_cases_and_draws(roots):
+    for root in roots:
+        path = root/'test'/'test.json'
+        report = json.loads(path.read_text(encoding='utf-8'))
+        row = next(r for r in report['cases'] if r['case_id'] == 'B')
+        row.update(foreground_voxels=row['pixel_count'], foreground_sse=row['squared_error_sum'])
+        _write(path, report)
+    report = run(*roots, resamples=100)
+    assert report['run']['metrics']['background_mse'] == pytest.approx(.02/12)
+    assert report['run_minus_previous']['background_mse'] == dict(
+        difference=pytest.approx(-.02/12), ci95=None, better_cases=1, worse_cases=0, tied_cases=0)
+
+
 def test_empty_regions_and_undefined_hfen_are_not_counted_as_ties(roots):
     for root in roots:
         path = root/'test'/'test.json'
         report = json.loads(path.read_text(encoding='utf-8'))
         for row in report['cases']:
-            row.update(edge_voxels=0, edge_sse=0., log_reference_energy=0.)
+            row.update(edge_voxels=0, edge_sse=0., log_reference_energy=0.,
+                       foreground_voxels=row['pixel_count'], foreground_sse=row['squared_error_sum'])
         _write(path, report)
     report = run(*roots, resamples=100)
-    for key in ('hfen', 'edge_mse', 'edge_psnr'):
+    for key in ('hfen', 'edge_mse', 'edge_psnr', 'background_mse'):
         assert report['run']['metrics'][key] is None
         assert report['run_minus_previous'][key] == dict(
             difference=None, ci95=None, better_cases=0, worse_cases=0, tied_cases=0)

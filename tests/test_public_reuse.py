@@ -19,6 +19,8 @@ from vemgsbm.runtime import fingerprint
 
 BASE = Path(__file__).resolve().parents[1]/'configs/mri_v6_geometric_flow.yaml'
 PYRAMID = BASE.with_name('mri_ixi_pyramid.yaml')
+PHASE = BASE.with_name('mri_ixi_phase.yaml')
+PHASE_WEIGHTS = ('fine_nmse', 'phase_gradient', 'texture_energy', 'dc_excess')
 
 
 @pytest.fixture
@@ -118,6 +120,74 @@ def test_pyramid_reuses_original_cache_but_compares_with_detail(frozen):
     assert (run/'full_inventory.json.gz').read_bytes() == (frozen['previous']/'full_inventory.json.gz').read_bytes()
     with gzip.open(scratch/'trainval_inventory.json.gz') as stream:
         assert set(json.load(stream)['splits']) == {'train', 'val'}
+
+
+def test_phase_requires_pyramid_and_reuses_only_frozen_data(frozen):
+    original = frozen['previous']
+    detail = frozen['run']
+    pyramid, run, scratch = (original.parent/name for name in ('pyramid', 'phase', 'phase_scratch'))
+    detail_cfg = reuse(**frozen)
+    (detail/'formal.yaml').write_text(yaml.safe_dump(detail_cfg))
+    (detail/'history.json').write_text('{}')
+    (detail/'test').mkdir()
+    (detail/'test/test.json').write_text('{}')
+    args = dict(previous=pyramid, run=run, scratch=scratch, recipe=PHASE)
+    with pytest.raises(ValueError, match='pyramid transport'):
+        reuse(**dict(args, previous=detail), profile='phase')
+    prior = reuse(detail, pyramid, original.parent/'pyramid_scratch', PYRAMID, profile='pyramid')
+    (pyramid/'formal.yaml').write_text(yaml.safe_dump(prior))
+    # Only the comparison step may consume the scores. No prior weights are present.
+    (pyramid/'history.json').write_text('do not read')
+    with pytest.raises(ValueError, match='Missing previous report'):
+        reuse(**args, profile='phase')
+    (pyramid/'test').mkdir()
+    (pyramid/'test/test.json').write_text('do not read')
+    main(['--profile', 'phase'] + [part for k, path in args.items() for part in ('--' + k, str(path))])
+    cfg = prepare_config(scratch/'public.yaml', scratch/'dev.json.gz', scratch, run, run,
+                         scratch/'train_geometry.pt')
+    for name in ('full_inventory.json.gz', 'protocol.json', 'cohorts.json'):
+        assert (run/name).read_bytes() == (original/name).read_bytes()
+    assert cfg['data'] == prior['data'] and Path(cfg['data']['memmap_dir']) == original/'train_cache'
+    assert cfg['benchmark'] == prior['benchmark'] and 'test' not in cfg['data']
+    assert cfg['run_dir'] == str(run) and cfg['train']['geometry_cache'] == str(scratch/'train_geometry.pt')
+    assert not {'initial_ema', 'initial_sha256'} & cfg['train'].keys()
+    assert all(cfg['model'][key] is True for key in ('detail_transport', 'pyramid_transport', 'phase_transport'))
+    changes = yaml.safe_load(PHASE.read_bytes())
+    assert cfg['train'] == {**prior['train'], **changes['train'], 'geometry_cache': str(scratch/'train_geometry.pt')}
+    assert cfg['detail_loss'] == {**prior['detail_loss'], **changes['detail_loss']}
+    assert all(cfg['detail_loss'][key] > 0 for key in PHASE_WEIGHTS)
+    (run/'formal.yaml').write_text(yaml.safe_dump(cfg))
+    with pytest.raises(ValueError, match='pyramid transport run'):
+        reuse(run, original.parent/'another', original.parent/'another_scratch', PHASE, profile='phase')
+
+
+@pytest.mark.parametrize('key', PHASE_WEIGHTS)
+def test_phase_requires_every_positive_weight(key):
+    changes = dict(model=dict(phase_transport=True), detail_loss=dict.fromkeys(PHASE_WEIGHTS, 1.0))
+    for invalid in (0, -1, True, float('nan'), float('inf'), '1', None):
+        changes['detail_loss'][key] = invalid
+        with pytest.raises(ValueError, match=key):
+            apply_recipe(yaml.safe_load(PYRAMID.read_bytes()), changes, profile='phase')
+    del changes['detail_loss'][key]
+    with pytest.raises(ValueError, match='phase loss weights'):
+        apply_recipe(yaml.safe_load(PYRAMID.read_bytes()), changes, profile='phase')
+
+
+def test_phase_opt_in_and_inheritance():
+    changes = dict(model=dict(phase_transport=True), detail_loss=dict.fromkeys(PHASE_WEIGHTS, 1.0))
+    cfg = yaml.safe_load(PYRAMID.read_bytes())
+    with pytest.raises(ValueError, match='requires pyramid'):
+        apply_recipe({}, changes, profile='phase')
+    with pytest.raises(ValueError, match='profile'):
+        apply_recipe(cfg, changes, profile='pyramid')
+    with pytest.raises(ValueError, match='profile'):
+        apply_recipe(cfg, yaml.safe_load(PYRAMID.read_bytes()), profile='phase')
+    with pytest.raises(ValueError, match='Forbidden recipe key'):
+        apply_recipe(cfg, dict(sampling=dict(steps=4), **changes), profile='phase')
+    apply_recipe(cfg, changes, profile='phase')
+    assert cfg['model']['phase_transport'] is True
+    with pytest.raises(ValueError, match='profile'):
+        apply_recipe(cfg, yaml.safe_load(PYRAMID.read_bytes()), profile='pyramid')
 
 
 @pytest.mark.parametrize('field,value', [
