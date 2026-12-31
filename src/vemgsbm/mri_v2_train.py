@@ -201,6 +201,8 @@ def geometry_contract(cfg, digest):
             from .precision_observation import PrecisionObservation
             contract.update(phase_transport='overlapping_haar_v1',
                             bounded_iterations=PrecisionObservation.iterations)
+        if cfg['model'].get('ridge_transport'):
+            contract.update(ridge_transport='chart_hr_jet_v1')
     return contract
 
 
@@ -321,6 +323,8 @@ def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
             if model.phase_transport:
                 report.update(bounded_projection=f'guarded_{model.observation.iterations}',
                               readout='overlapping_haar_null_update')
+            if model.ridge_transport:
+                report.update(readout='overlapping_haar_then_chart_hr_jet')
         else:
             report = fit_observation_v6(dataset, max_cases=cfg['geometry']['calibration_cases'], seed=seed)
         chart, diagnostics = fit_frame(torch.cat(patches), stats, model.chart.dim, seed)
@@ -788,6 +792,7 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                                         'bounded_lr_peak', 'transport_nmse_gain', 'midpoint_endpoint_nmse',
                                         'pyramid_gain', 'bounded_midpoint_mse', 'bounded_step_gain',
                                         'phase_prior_mse', 'phase_mse_gain', 'dc_clip_mae',
+                                        'ridge_prior_mse', 'ridge_mse_gain',
                                         'dc_violation', 'start_residual_rms_ratio', 'normalized_mse',
                                         'texture_ssim', 'texture_contrast'):
                                 if key in terms:

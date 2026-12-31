@@ -42,6 +42,8 @@ PYRAMID_TERMS = ('tissue_nmse', 'z_nmse', 'pyramid_gain')
 # Removing stage 2's last encoder checkpoint cost 7.7 GiB on the IXI pyramid.
 PHASE_PROBE_HEADROOM = 9 * GIB
 PHASE_TERMS = ('fine_nmse', 'phase_gradient', 'texture_energy', 'dc_excess')
+RIDGE_LOSSES = ('ridge_vector', 'ridge_alignment', 'ridge_detail')
+RIDGE_TERMS = (*RIDGE_LOSSES, 'ridge_prior_mse', 'ridge_mse_gain')
 FLOW_TERMS = ('loss', 'flow_matching', 'hf_nmse', 'mean_nmse', 'curvature_rms',
               'velocity_rms', 'dc_violation', 'gate_mean', 'uncertainty_loss',
               'start_residual_rms_ratio')
@@ -53,12 +55,23 @@ def is_flow(cfg):
 
 
 def required_gpus(cfg):
-    phase = cfg['model'].get('phase_transport', False)
+    model = cfg['model']
+    phase = model.get('phase_transport', False)
+    ridge = model.get('ridge_transport', False)
     if (type(phase) is not bool
-            or phase and (not is_flow(cfg) or cfg['model'].get('pyramid_transport') is not True)):
+            or phase and (not is_flow(cfg) or model.get('pyramid_transport') is not True)):
         raise ValueError('phase_transport requires geometric flow with pyramid_transport')
+    if type(ridge) is not bool or ridge and (not phase or model.get('detail_transport') is not True):
+        raise ValueError('ridge_transport requires phase_transport and detail_transport')
     if is_flow(cfg) and (not cfg['train'].get('main_only') or 'stage2' not in cfg['train']):
         raise ValueError('Geometric flow requires two-stage main-only training')
+    if ridge and (cfg.get('benchmark', {}).get('name') != 'ixi_t2'
+                  or model.get('observation_model') != 'bicubic4' or model.get('observation_size') != 256
+                  or cfg['data']['scale'] != 4 or cfg['train'].get('require_full_plane') is not True
+                  or cfg['data']['patch_size'] != [7, 256, 256]
+                  or cfg['train']['stage2']['patch_size'] != [5, 256, 256]
+                  or cfg['evaluation']['patch_size'] != [5, 256, 256]):
+        raise ValueError('ridge_transport requires full-plane IXI T2 x4 training and validation')
     return 3 if cfg['train'].get('main_only') else 4
 
 
@@ -188,14 +201,17 @@ def flow_bank_diagnostics(bank, case_count):
     return summary
 
 
-def flow_measurements(terms, *, final, pyramid=False, phase=False):
+def flow_measurements(terms, *, final, pyramid=False, phase=False, ridge=False):
     import torch
 
+    phase = phase or ridge
     pyramid = pyramid or phase
     if pyramid and not all(key in terms for key in PYRAMID_TERMS):
         raise RuntimeError('Missing pyramid supervision or gain')
     if phase and (missing := [key for key in PHASE_TERMS if key not in terms]):
         raise RuntimeError(f'Missing phase supervision: {missing}')
+    if ridge and (missing := [key for key in RIDGE_TERMS if key not in terms]):
+        raise RuntimeError(f'Missing ridge supervision: {missing}')
     values = torch.stack([value.detach().reshape(()) for value in terms.values()]).float().tolist()
     checks = dict(zip(terms, values, strict=True))
     if (not all(math.isfinite(value) for value in values)
@@ -203,6 +219,7 @@ def flow_measurements(terms, *, final, pyramid=False, phase=False):
             or pyramid and min(checks['tissue_nmse'], checks['z_nmse']) < 0
             or phase and min(checks[key] for key in PHASE_TERMS) < 0
             or phase and final and checks['fine_nmse'] == 0
+            or ridge and min(checks[key] for key in (*RIDGE_LOSSES, 'ridge_prior_mse')) < 0
             or final and min(checks['curvature_rms'], checks['velocity_rms']) <= 0):
         raise RuntimeError(f'Invalid geometric flow supervision: {checks}')
     if pyramid or 'bounded_lr_mae' in checks:
@@ -210,10 +227,12 @@ def flow_measurements(terms, *, final, pyramid=False, phase=False):
     return {key: checks[key] for key in FLOW_TERMS}
 
 
-def flow_parameter_groups(model, *, pyramid, phase):
-    # Assign nested parameters first to measure phase, pyramid and parent
-    # flow gradients independently on each rank.
+def flow_parameter_groups(model, *, pyramid, phase, ridge=False):
+    # Assign both sibling heads before their parents so a live child
+    # cannot conceal a dead pyramid or flow module on any rank.
     modules = {}
+    if ridge:
+        modules['ridge'] = model.flow.pyramid.ridge
     if phase:
         modules['phase'] = model.flow.pyramid.phase
     if pyramid:
@@ -242,6 +261,8 @@ def gradient_norms(groups, *, flow, final):
         required += ('pyramid', 'corrector')
     if 'phase' in groups:
         required += ('phase',)
+    if 'ridge' in groups:
+        required += ('ridge',)
     if flow and (not all(math.isfinite(value) for value in norms.values())
                  or final and min(norms[key] for key in required) <= 0):
         raise RuntimeError(f'Invalid geometric flow gradients: {norms}')
@@ -313,6 +334,7 @@ def rank_trial(args):
         flow = is_flow(cfg)
         pyramid = cfg['model'].get('pyramid_transport', False)
         phase = cfg['model'].get('phase_transport', False)
+        ridge = cfg['model'].get('ridge_transport', False)
         stage_names = FLOW_STAGES if flow else STAGES
         main_only = settings.get('main_only', False)
         if main_only and (args.quality or not args.compiled):
@@ -374,7 +396,7 @@ def rank_trial(args):
                 for name in ('chart', 'flow'):
                     timer.wrap(getattr(model, name), 'forward', name, stack)
                 groups['chart'] = list(model.chart.parameters())
-                groups.update(flow_parameter_groups(model, pyramid=pyramid, phase=phase))
+                groups.update(flow_parameter_groups(model, pyramid=pyramid, phase=phase, ridge=ridge))
             else:
                 timer.wrap(model, 'decode_prediction', 'pixel_refinement', stack)
                 timer.wrap(atlas, 'forward', 'jetatlas_regularizer', stack)
@@ -405,7 +427,8 @@ def rank_trial(args):
                 with torch.autocast('cuda', dtype=torch.bfloat16):
                     terms = wrapped(lr, hr, batch['id'])
                 if flow:
-                    flow_values = flow_measurements(terms, final=index == steps-1, pyramid=pyramid, phase=phase)
+                    flow_values = flow_measurements(terms, final=index == steps-1,
+                                                    pyramid=pyramid, phase=phase, ridge=ridge)
                 elif not torch.isfinite(terms['loss']):
                     raise FloatingPointError('Nonfinite preflight loss')
                 with timer.mark('backward'):
@@ -619,6 +642,7 @@ def progressive_preflight(cfg,scratch,devices,trial):
     flow = is_flow(cfg)
     pyramid = flow and cfg['model'].get('pyramid_transport', False)
     phase = cfg['model'].get('phase_transport', False)
+    ridge = cfg['model'].get('ridge_transport', False)
     main_only = cfg['train'].get('main_only',False)
     world = required_gpus(cfg)
     if len(devices) != world:
@@ -686,7 +710,7 @@ def progressive_preflight(cfg,scratch,devices,trial):
         if pyramid:
             # The shorter second stage may fit all encoder activations. Allow
             # one extra compile only with clear headroom on every rank. An
-            # OOM or a slower uncheckpointed encoder keeps the proven plan.
+            # OOM keeps the proven plan.
             first = compiled[0]
             headroom = PHASE_PROBE_HEADROOM if phase else PYRAMID_PROBE_HEADROOM
             if (stage == 2 and type(first['checkpointing']) is int and first['checkpointing'] == 1
@@ -696,6 +720,13 @@ def progressive_preflight(cfg,scratch,devices,trial):
                 if result is not None and result[1]['peak_reserved'] <= PEAK_LIMIT:
                     compiled.append(result[1])
             chosen = max(compiled, key=lambda row: row['patches_per_second'])
+            # The short smoke timing is noisy. For ridge only, spend spare
+            # memory on saved encoder activations within 1% of peak throughput.
+            if ridge and len(compiled) == 2:
+                extra = compiled[1]
+                if (extra['peak_reserved'] > first['peak_reserved']
+                        and extra['patches_per_second'] >= .99 * chosen['patches_per_second']):
+                    chosen = extra
         else:
             maximum = max(row['patches_per_second'] for row in compiled)
             in_target = [row for row in compiled if row['peak_reserved'] >= 60*GIB

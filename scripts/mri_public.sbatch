@@ -53,16 +53,20 @@ jq '{projected_hours, validation_seconds, batches: [.stages[].batch_size]}' "$ru
 if [[ -n "${MRI_PREVIOUS_RUN:-}" ]]; then
     jq -e 'all(.stages[].ranks[]; .gradients[-1].corrector > 0 and
         .losses[-1].bounded_lr_mae >= 0 and .losses[-1].edge_nmse > 0)' "$run/selected.json" >/dev/null
-    if [[ "$profile" == pyramid || "$profile" == phase ]]; then
+    if [[ "$profile" == pyramid || "$profile" == phase || "$profile" == ridge ]]; then
         jq -e --arg profile "$profile" '
-            def positive: type == "number" and . > 0;
-            def nonnegative: type == "number" and . >= 0;
+            def finite: type == "number" and isfinite and (isnan | not);
+            def positive: finite and . > 0;
+            def nonnegative: finite and . >= 0;
             all(.stages[].ranks[]; .gradients[-1] as $g | .losses[-1] as $l |
                 ($g.pyramid | positive) and ($l.tissue_nmse | positive) and ($l.z_nmse | positive) and
-                ($profile != "phase" or (
+                ($profile == "pyramid" or (
                     ($g.phase | positive) and ($l.fine_nmse | positive) and
                     ($l.phase_gradient | nonnegative) and ($l.texture_energy | nonnegative) and
-                    ($l.dc_excess | nonnegative))))' \
+                    ($l.dc_excess | nonnegative))) and
+                ($profile != "ridge" or (
+                    ($g.ridge | positive) and ($l.ridge_vector | nonnegative) and
+                    ($l.ridge_alignment | nonnegative) and ($l.ridge_detail | nonnegative))))' \
             "$run/selected.json" >/dev/null
     fi
 fi

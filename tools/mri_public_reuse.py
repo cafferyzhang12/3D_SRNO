@@ -46,8 +46,16 @@ PHASE_RECIPE_KEYS = {
     'model': PYRAMID_RECIPE_KEYS['model'] | {'phase_transport'},
     'detail_loss': PYRAMID_RECIPE_KEYS['detail_loss'] | PHASE_LOSSES,
 }
-PROFILES = {'detail': RECIPE_KEYS, 'pyramid': PYRAMID_RECIPE_KEYS, 'phase': PHASE_RECIPE_KEYS}
-POSITIVE_KEYS = PHASE_LOSSES | {'learning_rate', 'flow_lr_multiplier', 'tissue_nmse', 'z_nmse'}
+RIDGE_LOSSES = {'ridge_vector', 'ridge_alignment', 'ridge_detail'}
+RIDGE_RECIPE_KEYS = {
+    **PHASE_RECIPE_KEYS,
+    # The three earlier transport switches must come from the comparison run.
+    'model': {'ridge_transport', 'flow_width'},
+    'detail_loss': PHASE_RECIPE_KEYS['detail_loss'] | RIDGE_LOSSES,
+}
+PROFILES = {'detail': RECIPE_KEYS, 'pyramid': PYRAMID_RECIPE_KEYS,
+            'phase': PHASE_RECIPE_KEYS, 'ridge': RIDGE_RECIPE_KEYS}
+POSITIVE_KEYS = PHASE_LOSSES | RIDGE_LOSSES | {'learning_rate', 'flow_lr_multiplier', 'tissue_nmse', 'z_nmse'}
 DEV = ('train', 'val')
 SPLITS = (*DEV, 'test')
 
@@ -62,7 +70,7 @@ def _merge_recipe(cfg, changes, allowed, prefix=''):
             raise ValueError(f'Forbidden recipe key: {path}')
         if isinstance(allowed, dict) and allowed[key] is not None:
             _merge_recipe(cfg.setdefault(key, {}), value, allowed[key], path + '.')
-        elif key in {'detail_transport', 'pyramid_transport', 'phase_transport'}:
+        elif key in {'detail_transport', 'pyramid_transport', 'phase_transport', 'ridge_transport'}:
             if value is not True:
                 raise ValueError(f'{path} must be true')
             cfg[key] = True
@@ -80,15 +88,23 @@ def _merge_recipe(cfg, changes, allowed, prefix=''):
 def apply_recipe(cfg, changes, *, profile=None):
     """Permit only overrides belonging to the most specific enabled profile."""
     model = changes.get('model') if isinstance(changes, dict) else None
+    ridge = isinstance(model, dict) and model.get('ridge_transport') is True
     phase = isinstance(model, dict) and model.get('phase_transport') is True
     pyramid = isinstance(model, dict) and model.get('pyramid_transport') is True
-    requested = 'phase' if phase else 'pyramid' if pyramid else 'detail'
+    requested = 'ridge' if ridge else 'phase' if phase else 'pyramid' if pyramid else 'detail'
     inherited = cfg.get('model', {})
     if (profile is not None and profile != requested
-            or inherited.get('phase_transport') and not phase
+            or inherited.get('ridge_transport') and not ridge
+            or inherited.get('phase_transport') and not (phase or ridge)
             or inherited.get('pyramid_transport') and requested == 'detail'):
         raise ValueError('Recipe does not match the requested public profile')
+    phase_switches = ('detail_transport', 'pyramid_transport', 'phase_transport')
+    if ridge and (inherited.get('ridge_transport', False) is not False
+                  or not all(inherited.get(key) is True for key in phase_switches)):
+        raise ValueError('Expected a completed IXI phase transport run as the comparison')
     _merge_recipe(cfg, changes, PROFILES[requested])
+    if ridge and not RIDGE_LOSSES <= changes.get('detail_loss', {}).keys():
+        raise ValueError('Ridge transport requires all three ridge loss weights')
     if phase and cfg['model'].get('pyramid_transport') is not True:
         raise ValueError('Phase transport requires pyramid transport')
     if phase and not PHASE_LOSSES <= changes.get('detail_loss', {}).keys():
@@ -169,11 +185,12 @@ def reuse(previous, run, scratch, recipe, profile=None):
         train.pop(key, None)
     train['geometry_cache'] = str(geometry)
     cfg['run_dir'] = str(run)
-    previous_detail = cfg['model'].get('detail_transport') is True
-    previous_pyramid = cfg['model'].get('pyramid_transport') is True and not cfg['model'].get('phase_transport')
+    model = cfg['model']
+    previous_detail = model.get('detail_transport') is True
+    previous_pyramid = model.get('pyramid_transport') is True and not model.get('phase_transport')
     apply_recipe(cfg, yaml.safe_load(recipe.read_bytes()), profile=profile)
-    if cfg['model'].get('pyramid_transport'):
-        if cfg['model'].get('phase_transport') and not previous_pyramid:
+    if model.get('pyramid_transport'):
+        if model.get('phase_transport') and not model.get('ridge_transport') and not previous_pyramid:
             raise ValueError('Expected a completed IXI pyramid transport run as the comparison')
         if not previous_detail:
             raise ValueError('Expected a completed IXI detail transport run as the comparison')

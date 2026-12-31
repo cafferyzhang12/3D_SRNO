@@ -24,6 +24,9 @@ def validate_flow(cfg):
             raise ValueError(f'Invalid geometry.{key}')
     pyramid = model.get('pyramid_transport', False)
     phase = model.get('phase_transport', False)
+    ridge = model.get('ridge_transport', False)
+    if type(ridge) is not bool or (ridge and not phase):
+        raise ValueError('Ridge transport requires phase transport')
     if type(phase) is not bool or (phase and (not pyramid or model.get('observation_model') != 'bicubic4')):
         raise ValueError('Phase transport requires full-plane bicubic pyramid transport')
     if type(pyramid) is not bool or (pyramid and not model.get('detail_transport')):
@@ -48,6 +51,8 @@ def validate_flow(cfg):
             expected.update(('tissue_nmse', 'z_nmse'))
         if phase:
             expected.update(('fine_nmse', 'phase_gradient', 'texture_energy', 'dc_excess'))
+        if ridge:
+            expected.update(('ridge_vector', 'ridge_alignment', 'ridge_detail'))
         if set(weights) != expected or any(
                 type(w) not in (int, float) or not math.isfinite(w) or w <= 0 for w in weights.values()):
             raise ValueError('Expected positive detail transport loss weights')
@@ -210,6 +215,7 @@ class Source:
     dc: torch.Tensor
     center: torch.Tensor
     geo: LocalGeometry
+    texture: torch.Tensor | None = None
 
 
 class GeometricFlowSR25D(IsoHATBridge25D):
@@ -217,7 +223,7 @@ class GeometricFlowSR25D(IsoHATBridge25D):
 
     def __init__(self, dim=128, bridge_width=96, tangent_dim=6, flow_width=48, source_std=.18,
                  observation_model='box4', observation_size=None, detail_transport=False,
-                 pyramid_transport=False, phase_transport=False, **kwargs):
+                 pyramid_transport=False, phase_transport=False, ridge_transport=False, **kwargs):
         super().__init__(dim=dim, bridge_width=bridge_width, **kwargs)
         if (type(tangent_dim) is not int or not 5 <= tangent_dim <= 7 or not 0 < source_std <= 1
                 or self.residual_correction or self.detail_bridge or self.solver != 'euler'
@@ -230,6 +236,9 @@ class GeometricFlowSR25D(IsoHATBridge25D):
         self.detail_transport = detail_transport
         self.pyramid_transport = pyramid_transport
         self.phase_transport = phase_transport
+        self.ridge_transport = ridge_transport
+        if ridge_transport and not phase_transport:
+            raise ValueError('Ridge transport requires phase transport')
         if phase_transport and (not pyramid_transport or observation_model != 'bicubic4'):
             raise ValueError('Phase transport requires bicubic pyramid transport')
         if pyramid_transport and not detail_transport:
@@ -254,6 +263,10 @@ class GeometricFlowSR25D(IsoHATBridge25D):
                 if phase_transport:
                     from .phase_transport import PhaseTransport
                     self.flow.pyramid.phase = PhaseTransport(dim, flow_width)
+                    if ridge_transport:
+                        from .ridge_transport import RidgeTransport
+                        self.refinement.texture = nn.Conv3d(self.refinement.output.in_channels, 4, 1)
+                        self.flow.pyramid.ridge = RidgeTransport(dim, flow_width, tangent_dim)
         elif self.whole_plane:
             from .public_observation import PlaneObservation
             self.observation = PlaneObservation(observation_model, observation_size)
@@ -307,7 +320,12 @@ class GeometricFlowSR25D(IsoHATBridge25D):
 
     def source(self, lr, base, condition):
         first, features = self(condition)
-        prior = self.decode_prediction(first.float(), base, condition, bridge_features=features)
+        texture = None
+        if self.ridge_transport:
+            prior, texture = self.decode_prediction(first.float(), base, condition,
+                                                    bridge_features=features, return_texture=True)
+        else:
+            prior = self.decode_prediction(first.float(), base, condition, bridge_features=features)
         if self.detail_transport:
             from .detail_transport import structure_field
             geo = self.chart(condition, features, structure_field(lr, self.scale))
@@ -322,7 +340,7 @@ class GeometricFlowSR25D(IsoHATBridge25D):
                 # Preserve the prior's DC and condition the flow on its LR error.
                 raw = self.observation.linear(prior)
                 dc = 4 * F.avg_pool3d(prior.float() - base.float(), (1, 4, 4))
-                return Source(base, lr, raw, raw, dc, center, geo)
+                return Source(base, lr, raw, raw, dc, center, geo, texture)
             raw = self.observation.downsample(prior)
             tol = self.observation_tolerance
             mean = lr + torch.clamp(raw-lr, -tol, tol)
@@ -383,12 +401,19 @@ class GeometricFlowSR25D(IsoHATBridge25D):
             return (*result, proposal) if return_proposal else result
         return detail, middle, bend, v0, v1
 
-    def final_readout(self, source, detail, condition):
-        lifted = self.lift(source, detail)
+    def final_readout(self, source, detail, condition, *, diagnostics=False):
+        before = self.lift(source, detail)
+        phased = before
         if self.phase_transport:
             from .phase_transport import phase_readout
-            return phase_readout(self, source, condition, lifted), lifted
-        return lifted, lifted
+            phased = phase_readout(self, source, condition, before)
+        lifted, normal = phased, None
+        if self.ridge_transport:
+            from .ridge_transport import ridge_readout
+            lifted, normal = ridge_readout(self, source, condition, detail, phased)
+        if diagnostics:
+            return lifted, before, phased, normal
+        return lifted, before
 
     @torch.no_grad()
     def restore(self, lr, base=None, steps=2, generator=None, atlas=None, *, stochastic=False):
@@ -407,7 +432,7 @@ def flow_objective(obj, lr, hr, base, condition):
     source = m.source(lr, base, condition)
     detail, middle, bend, v0, v1, midpoint, proposal = m.integrate(
         source, source.center, return_midpoint=True, return_proposal=True)
-    lifted, before_phase = m.final_readout(source, detail, condition)
+    lifted, before_phase, phased, normal = m.final_readout(source, detail, condition, diagnostics=True)
     prediction = m.observation.project_bounded(lifted, lr) if m.detail_transport else lifted
     # Paired targets only enter supervision. Nothing in the deployed rollout
     # sees the HR endpoint, random time, or a teacher-forced intermediate.
@@ -447,6 +472,9 @@ def flow_objective(obj, lr, hr, base, condition):
             if m.phase_transport:
                 from .phase_transport import phase_terms
                 terms.update(phase_terms(m, prediction, hr, lr, lifted, squared))
+            if m.ridge_transport:
+                from .ridge_transport import ridge_terms
+                terms.update(ridge_terms(m, prediction, hr, phased, normal))
             terms['loss'] = terms['loss'] + sum(terms[k]*w for k,w in obj.cfg['detail_loss'].items())
         mean_target = m.observation.linear(hr) if m.whole_plane else m.observation.downsample(hr)
         terms.update(flow_matching=(velocity-target_velocity).square().mean(),
@@ -479,7 +507,14 @@ def flow_objective(obj, lr, hr, base, condition):
                     # Same single slab and bounded solve as the midpoint probe.
                     prior = m.observation.project_bounded(before_phase[:1], lr[:1])
                     prior_mse = (prior-hr[:1]).square().mean()
-                    terms.update(phase_prior_mse=prior_mse, phase_mse_gain=prior_mse-endpoint_mse,
+                    phase_mse = endpoint_mse
+                    if m.ridge_transport:
+                        # Compare consecutive bounded images on the very same
+                        # slab so ridge improvements are not credited to phase.
+                        projected = m.observation.project_bounded(phased[:1], lr[:1])
+                        phase_mse = (projected-hr[:1]).square().mean()
+                        terms.update(ridge_prior_mse=phase_mse, ridge_mse_gain=phase_mse-endpoint_mse)
+                    terms.update(phase_prior_mse=prior_mse, phase_mse_gain=prior_mse-phase_mse,
                                  dc_clip_mae=(m.observation.downsample(lifted.clamp(0, 1))-lr).abs().mean())
         terms.update(curvature_rms=bend.square().mean().sqrt(),
                      velocity_rms=(.5*(v0.square().mean()+v1.square().mean())).sqrt(),

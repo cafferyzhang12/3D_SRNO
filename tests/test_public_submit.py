@@ -8,12 +8,15 @@ import pytest
 import yaml
 
 
-@pytest.mark.parametrize('profile,previous', [('pyramid', 'detail'), ('phase', 'pyramid')])
+@pytest.mark.parametrize('profile,previous', [
+    ('pyramid', 'detail'), ('phase', 'pyramid'), ('ridge', 'ixi_phase_34dd83a'),
+])
 def test_submission_keeps_comparison_separate_from_data(tmp_path, profile, previous):
     bash = shutil.which('bash') or 'C:/Program Files/Git/bin/bash.exe'
     if not Path(bash).is_file():
         pytest.skip('Bash unavailable')
     root = Path(__file__).resolve().parents[1]
+    owner = 'ixi_t2_x4_a101e81' if profile == 'ridge' else 'original'
 
     def write(path, text='{}'):
         target = tmp_path/path
@@ -31,8 +34,10 @@ git() { echo mock-commit; }
     write('scripts/mri_slurm_dependencies.sh', f'''
 mri_slurm_submit() {{
     [[ "$MRI_PREVIOUS_RUN" == "$PWD/runs/mri/v6/{previous}" &&
-       "$MRI_DATA_ROOT" == "$HOME/data/IXI_T2/xy4/original" &&
+       "$MRI_DATA_ROOT" == "$HOME/data/IXI_T2/xy4/{owner}" &&
        "$MRI_PUBLIC_PROFILE" == {profile} &&
+       "$MRI_GPUS" == 3 && "$SBATCH_QOS" == normal &&
+       "$TMPDIR" == "$PWD/tmp/$RUN_ID" && "$TMP" == "$TMPDIR" && "$TEMP" == "$TMPDIR" &&
        "$MRI_DETAIL_RECIPE" == "$PWD/configs/mri_ixi_{profile}.yaml" ]] || return 1
     echo 1234
 }}
@@ -41,8 +46,8 @@ mri_slurm_submit() {{
     interpreter.chmod(0o755)
     write('weights/weights.json')
     write(f'configs/mri_ixi_{profile}.yaml')
-    write('home/data/IXI_T2/xy4/original/frozen')
-    cache = write('tmp/original/train_cache/manifest.json').parent
+    write(f'home/data/IXI_T2/xy4/{owner}/frozen')
+    cache = write(f'tmp/{owner}/train_cache/manifest.json').parent
     prior = Path('runs/mri/v6')/previous
     write(prior/'formal.yaml', yaml.safe_dump(dict(data=dict(memmap_dir=str(cache)))))
     for name in ('protocol.json', 'full_inventory.json.gz', 'cohorts.json', 'history.json', 'test/test.json'):
@@ -56,14 +61,14 @@ mri_slurm_submit() {{
     assert submit('ixi_t2', 'wrong', previous, 'bad-profile').returncode
     assert submit('ixi_t2', 'wrong', previous, profile, previous).returncode
     assert not (tmp_path/prior.parent/'wrong').exists()
-    for run, extra in [('new', ()), ('explicit', ('original',))]:
+    for run, extra in [('new', ()), ('explicit', (owner,))]:
         result = submit('ixi_t2', run, previous, profile, *extra)
         assert result.returncode == 0, result.stderr
         assert (tmp_path/prior.parent/run/'jobs.tsv').read_text().strip() == 'train-test\t1234'
         assert submit('ixi_t2', run, previous, profile, *extra).returncode
 
 
-@pytest.mark.parametrize('profile', ['pyramid', 'phase'])
+@pytest.mark.parametrize('profile', ['pyramid', 'phase', 'ridge'])
 def test_preflight_checks_each_stage_and_rank(profile):
     jq = shutil.which('jq')
     if not jq:
@@ -80,7 +85,7 @@ def test_preflight_checks_each_stage_and_rank(profile):
 
     checks = [(0, 2, 'gradients', 'pyramid', 0), (1, 0, 'losses', 'tissue_nmse', 0),
               (1, 1, 'losses', 'z_nmse', 0)]
-    if profile == 'phase':
+    if profile in ('phase', 'ridge'):
         assert not accepted()
         for stage in report['stages']:
             for rank in stage['ranks']:
@@ -89,11 +94,19 @@ def test_preflight_checks_each_stage_and_rank(profile):
         checks += [(1, 2, 'gradients', 'phase', 0), (0, 0, 'losses', 'fine_nmse', 0),
                    (0, 1, 'losses', 'phase_gradient', -1), (1, 1, 'losses', 'texture_energy', -1),
                    (1, 0, 'losses', 'dc_excess', -1)]
+    if profile == 'ridge':
+        assert not accepted()
+        for stage in report['stages']:
+            for rank in stage['ranks']:
+                rank['gradients'][-1].update(ridge=1)
+                rank['losses'][-1].update(ridge_vector=0, ridge_alignment=0, ridge_detail=0)
+        checks += [(1, 2, 'gradients', 'ridge', 0), (0, 0, 'losses', 'ridge_vector', -1),
+                   (0, 1, 'losses', 'ridge_alignment', -1), (1, 1, 'losses', 'ridge_detail', -1)]
     assert accepted()
     for stage, rank, group, field, invalid in checks:
         values = report['stages'][stage]['ranks'][rank][group][-1]
         original = values[field]
-        for value in (invalid, None, '1'):
+        for value in (invalid, None, '1', float('inf'), float('nan')):
             values[field] = value
             assert not accepted(), (field, value)
         values[field] = original

@@ -116,6 +116,15 @@ def pyramid_config():
     return cfg
 
 
+def ridge_config():
+    cfg = pyramid_config()
+    cfg['model'].update(phase_transport=True, ridge_transport=True,
+                        observation_model='bicubic4', observation_size=256)
+    cfg['train']['require_full_plane'] = True
+    cfg['evaluation']['patch_size'] = [5, 256, 256]
+    return cfg
+
+
 @pytest.mark.parametrize('phase,first,second,expected', [
     (False, [(2, 68)], [(1, 59)], (2, 1)),  # near target, no extra compile
     (False, [(2, 66)], [(1, 58), ('refinement_only', 68)], (2, 'refinement_only')),
@@ -218,6 +227,64 @@ def test_phase_gate_rejects_invalid_profile_and_propagates_non_memory_errors(tmp
     assert not (tmp_path/'formal.yaml').exists() and not (tmp_path/'selected.json').exists()
 
 
+@pytest.mark.parametrize('section,key,value', [
+    ('model', 'ridge_transport', 1), ('model', 'phase_transport', False),
+    ('model', 'pyramid_transport', False), ('model', 'detail_transport', False),
+    ('model', 'observation_model', 'fourier4'), ('model', 'observation_size', 320),
+    ('train', 'require_full_plane', False), ('benchmark', 'name', 'fastmri_knee'),
+    ('data', 'scale', 2), ('data', 'patch_size', [7, 128, 128]),
+    ('stage2', 'patch_size', [5, 128, 128]), ('evaluation', 'patch_size', [5, 128, 128]),
+])
+def test_ridge_requires_ixi_and_all_parent_transports(section, key, value):
+    cfg = ridge_config()
+    assert PROBE['required_gpus'](cfg) == 3
+    (cfg['train'] if section == 'stage2' else cfg)[section][key] = value
+    with pytest.raises(ValueError, match='transport'):
+        PROBE['required_gpus'](cfg)
+
+
+@pytest.mark.parametrize('first_peak,extra_peak,extra_rate,expected', [
+    (53.86, 61.58, 100., 'refinement_only'),
+    (59, 68, 99., 'refinement_only'),  # saved activations win a 1% throughput tie
+    (59, 68, 98.9, 1),
+    (59, 68.01, 110., 1),
+    (59, None, None, 1),  # OOM on the optional probe
+    (59.01, None, None, 1),  # insufficient headroom to try
+])
+def test_ridge_checkpoint_search_keeps_full_planes_and_batch(tmp_path, monkeypatch, first_peak,
+                                                            extra_peak, extra_rate, expected):
+    monkeypatch.setenv('SLURM_JOB_ID', '1234')
+    cfg = ridge_config()
+    probes = [(1, 2, 68.01, 100.), (1, 3, None, None), (1, 4, 62., 100.), (2, 1, first_peak, 100.)]
+    if first_peak <= 59:
+        probes.append((2, 'refinement_only', extra_peak, extra_rate))
+
+    def trial(batch, mode, tag, *, stage, measure_val):
+        s, m, peak, rate = probes.pop(0)
+        assert (stage, mode, batch, measure_val) == (s, m, 32, s == 1)
+        assert type(mode) is type(m)
+        if peak is None:
+            return None
+        return cfg, dict(batch_size=batch, checkpointing=mode, wall_ms=96000/rate, patches_per_second=rate,
+                         peak_reserved=int(peak*2**30), peak_allocated=int((peak-4)*2**30),
+                         validation_smoke=dict(seconds=400+mode, slice_count=11500) if measure_val else None)
+
+    PROBE['progressive_preflight'](cfg, tmp_path, DEVICES, trial)
+    assert not probes
+    profile = json.loads((tmp_path/'selected.json').read_bytes())
+    selected = yaml.safe_load((tmp_path/'formal.yaml').read_bytes())
+    assert selected['model']['ridge_transport'] and selected['model']['gradient_checkpointing'] == 4
+    assert selected['train']['stage2']['gradient_checkpointing'] == expected
+    assert selected['data']['patch_size'] == [7, 256, 256]
+    assert selected['train']['stage2']['patch_size'] == [5, 256, 256]
+    assert profile['validation_seconds'] == 404
+    assert [s['checkpointing'] for s in profile['stages']] == [4, expected]
+    for stage in profile['stages']:
+        assert stage['batch_size'] * profile['world_size'] == 96
+        assert all(c['peak_reserved'] <= 68*2**30 for c in stage['candidates'])
+        assert stage['patches_per_second'] >= .99 * max(c['patches_per_second'] for c in stage['candidates'])
+
+
 def test_flow_statistics_exclude_old_atlas_and_match_train_coverage():
     verify = PROBE['flow_bank_diagnostics']
     summary = dict(train_case_count=10, observation=dict(tolerance=0.))
@@ -298,36 +365,59 @@ def test_phase_measurements_require_finite_supervision_and_keep_pyramid_terms():
             verify({**terms, key: torch.tensor(0. if key == 'fine_nmse' else -1.)}, final=True, phase=True)
 
 
-def test_phase_gradient_cannot_mask_a_dead_parent_module():
+def test_ridge_measurements_require_nonnegative_losses_and_prior_with_signed_gain():
+    verify = PROBE['flow_measurements']
+    losses = ('ridge_vector', 'ridge_alignment', 'ridge_detail', 'ridge_prior_mse')
+    terms = {key: torch.tensor(1.) for key in (*PROBE['FLOW_TERMS'], *PROBE['PYRAMID_TERMS'], *PROBE['PHASE_TERMS'])}
+    terms.update({key: torch.tensor(0.) for key in losses})
+    terms.update(dc_violation=torch.tensor(0.), ridge_mse_gain=torch.tensor(-.25))
+    assert verify(terms, final=True, ridge=True) == {k: float(v) for k, v in terms.items()}
+    for key in (*losses, 'ridge_mse_gain', 'fine_nmse', 'pyramid_gain'):
+        with pytest.raises(RuntimeError, match='supervision'):
+            verify({k:v for k,v in terms.items() if k != key}, final=False, ridge=True)
+        with pytest.raises(RuntimeError, match='supervision'):
+            verify({**terms, key: torch.tensor(float('nan'))}, final=True, ridge=True)
+    for key in losses:
+        with pytest.raises(RuntimeError, match='supervision'):
+            verify({**terms, key: torch.tensor(-.1)}, final=False, ridge=True)
+
+
+@pytest.mark.parametrize('ridge', [False, True])
+def test_transport_gradients_cannot_mask_a_dead_parent_or_sibling(ridge):
     model = torch.nn.Module()
     model.detail_transport = True
     model.flow = torch.nn.Linear(1, 1, bias=False)
     model.flow.corrector = torch.nn.Linear(1, 1, bias=False)
     model.flow.pyramid = torch.nn.Linear(1, 1, bias=False)
     model.flow.pyramid.phase = torch.nn.Linear(1, 1, bias=False)
-    groups = PROBE['flow_parameter_groups'](model, pyramid=True, phase=True)
-    assert groups.keys() == {'flow', 'corrector', 'pyramid', 'phase'}
-    assert sum(map(len, groups.values())) == len(set(model.parameters())) == 4
+    if ridge:
+        model.flow.pyramid.ridge = torch.nn.Linear(1, 1, bias=False)
+    groups = PROBE['flow_parameter_groups'](model, pyramid=True, phase=True, ridge=ridge)
+    heads = ('phase', 'ridge') if ridge else ('phase',)
+    assert groups.keys() == {'flow', 'corrector', 'pyramid', *heads}
+    assert sum(map(len, groups.values())) == len(set(model.parameters())) == 3 + len(heads)
     assert groups['pyramid'][0] is model.flow.pyramid.weight
-    assert groups['phase'][0] is model.flow.pyramid.phase.weight
+    for head in heads:
+        assert groups[head][0] is getattr(model.flow.pyramid, head).weight
     model.chart = torch.nn.Linear(1, 1, bias=False)
     model.refinement = torch.nn.Linear(1, 1, bias=False)
     groups.update(chart=[model.chart.weight], refinement=[model.refinement.weight])
     sum(p.sum() for p in model.parameters()).backward()
     verify = PROBE['gradient_norms']
     assert verify(groups, flow=True, final=True) == dict.fromkeys(groups, 1.)
-    for key in ('flow', 'pyramid', 'phase'):
+    for key in ('flow', 'pyramid', *heads):
         grad = groups[key][0].grad
         grad.zero_()
         assert verify(groups, flow=True, final=False)[key] == 0.
         with pytest.raises(RuntimeError, match='gradients'):
             verify(groups, flow=True, final=True)
         grad.fill_(1.)
-    model.flow.pyramid.phase.weight.grad.fill_(float('nan'))
+    head = heads[-1]
+    groups[head][0].grad.fill_(float('nan'))
     with pytest.raises(RuntimeError, match='gradients'):
         verify(groups, flow=True, final=False)
-    model.flow.pyramid.phase.weight.grad = None
-    with pytest.raises(RuntimeError, match='Missing.*phase'):
+    groups[head][0].grad = None
+    with pytest.raises(RuntimeError, match=f'Missing.*{head}'):
         verify(groups, flow=True, final=True)
 
 

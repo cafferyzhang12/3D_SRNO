@@ -190,6 +190,8 @@ def run(checkpoint, inventory, output, device='cuda'):
             if cfg['model'].get('phase_transport'):
                 identity.update(phase_transport=True, pyramid_transport=True,
                                 projection='guarded', phase_readout='overlapping_haar_null_update')
+            if cfg['model'].get('ridge_transport'):
+                identity.update(ridge_transport=True, ridge_readout='chart_hr_jet_null_update')
         metrics, records = validate(model, ordered, cfg, context, output, extractors=extractors,
                                     slice_psnr=True, on_scored_case=observer)
         report = dict(**identity, metrics=_summarize(metrics, records, cases), cases=records)

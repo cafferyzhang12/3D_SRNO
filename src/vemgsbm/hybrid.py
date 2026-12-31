@@ -237,7 +237,7 @@ class PixelRefinement(nn.Module):
         nn.init.zeros_(self.output.weight)
         nn.init.zeros_(self.output.bias)
 
-    def forward(self,reconstruction,base,low,deterministic_reference=None):
+    def forward(self,reconstruction,base,low,deterministic_reference=None, *, return_texture=False):
         b,c,z,h,w = low.shape
         planes = low.permute(0,2,1,3,4).reshape(b*z,c,h,w)
         planes = F.gelu(F.pixel_shuffle(self.first(planes),2))
@@ -251,8 +251,13 @@ class PixelRefinement(nn.Module):
             combined = torch.cat([value.movedim(1, -1) for value in sources], -1).movedim(-1, 1)
         else:
             combined = torch.cat(sources, 1)
-        hidden = self.merge(combined)
-        return reconstruction+self.output(self.naf(hidden))
+        hidden = self.naf(self.merge(combined))
+        image = reconstruction+self.output(hidden)
+        if return_texture:
+            # Only the ridge profile installs this head. Project inside the
+            # checkpoint to keep four HR channels rather than the NAF volume.
+            return image, self.texture(hidden)
+        return image
 
 
 class HybridWaveletNAFNet25D(nn.Module):
@@ -819,18 +824,22 @@ class IsoHATBridge25D(nn.Module):
         # Already refined. A second unconstrained HR network would break the DC invariant.
         return base.float() + self.codec.decode(self.denormalize_state(endpoint.float()))
 
-    def decode_prediction(self, coefficients, base, condition, bridge_features=None):
+    def decode_prediction(self, coefficients, base, condition, bridge_features=None, *, return_texture=False):
         reconstruction = base + self.codec.decode(self.denormalize_state(coefficients))
         features = self.condition(condition) if bridge_features is None else bridge_features
+        options = dict(return_texture=True) if return_texture else {}
         if not (self.gradient_checkpointing and self.training and torch.is_grad_enabled()):
-            return self.refinement(reconstruction, base, features)
+            return self.refinement(reconstruction, base, features, **options)
         chunk = self.refinement_chunk or len(reconstruction)
         if len(reconstruction) <= chunk:
             return checkpoint(self.refinement, reconstruction, base, features, use_reentrant=False,
-                              preserve_rng_state=False)
+                              preserve_rng_state=False, **options)
         inputs = (tensor.split(chunk) for tensor in (reconstruction, base, features))
-        return torch.cat([checkpoint(self.refinement, *batch, use_reentrant=False, preserve_rng_state=False)
-                          for batch in zip(*inputs, strict=True)])
+        parts = [checkpoint(self.refinement, *batch, use_reentrant=False, preserve_rng_state=False, **options)
+                 for batch in zip(*inputs, strict=True)]
+        if return_texture:
+            return tuple(torch.cat(items) for items in zip(*parts, strict=True))
+        return torch.cat(parts)
 
     @torch.no_grad()
     def restore(self, lr, base=None, steps=2, sigma=None, generator=None, atlas=None, noise_steps=None,

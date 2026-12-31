@@ -1,0 +1,17 @@
+# Apply to the completed IXI phase run. Same subjects and 16+8 epoch budget.
+model:
+  ridge_transport: true
+detail_loss:
+  ridge_vector: 0.012
+  ridge_alignment: 0.022
+  ridge_detail: 0.016
+  texture_energy: 0.009
+  phase_gradient: 0.016
+  edge_nmse: 0.0024
+train:
+  flow_lr_multiplier: 1.15
+  stage2:
+    learning_rate: 0.00004
+    loss:
+      normalized_mse: 0.15
+      texture_ssim: 0.22

@@ -20,7 +20,9 @@ from vemgsbm.runtime import fingerprint
 BASE = Path(__file__).resolve().parents[1]/'configs/mri_v6_geometric_flow.yaml'
 PYRAMID = BASE.with_name('mri_ixi_pyramid.yaml')
 PHASE = BASE.with_name('mri_ixi_phase.yaml')
+RIDGE = BASE.with_name('mri_ixi_ridge.yaml')
 PHASE_WEIGHTS = ('fine_nmse', 'phase_gradient', 'texture_energy', 'dc_excess')
+RIDGE_WEIGHTS = ('ridge_vector', 'ridge_alignment', 'ridge_detail')
 
 
 @pytest.fixture
@@ -188,6 +190,79 @@ def test_phase_opt_in_and_inheritance():
     assert cfg['model']['phase_transport'] is True
     with pytest.raises(ValueError, match='profile'):
         apply_recipe(cfg, yaml.safe_load(PYRAMID.read_bytes()), profile='pyramid')
+
+
+def test_ridge_requires_completed_phase_and_keeps_frozen_data(frozen):
+    previous, run, scratch = (frozen[k] for k in ('previous', 'run', 'scratch'))
+    formal = previous/'formal.yaml'
+    prior = yaml.safe_load(formal.read_bytes())
+    for recipe in (frozen['recipe'], PYRAMID):
+        apply_recipe(prior, yaml.safe_load(recipe.read_bytes()))
+    formal.write_text(yaml.safe_dump(prior))
+    args = dict(frozen, recipe=RIDGE, profile='ridge')
+    with pytest.raises(ValueError, match='phase transport run'):
+        reuse(**args)
+    apply_recipe(prior, yaml.safe_load(PHASE.read_bytes()))
+    formal.write_text(yaml.safe_dump(prior))
+    (previous/'history.json').write_text('do not read')
+    with pytest.raises(ValueError, match='Missing previous report'):
+        reuse(**args)
+    (previous/'test').mkdir()
+    (previous/'test/test.json').write_text('do not read')
+    cfg = reuse(**args)
+    changes = yaml.safe_load(RIDGE.read_bytes())
+    assert cfg['data'] == prior['data'] and 'test' not in cfg['data']
+    assert cfg['benchmark'] == prior['benchmark']
+    assert (run/'full_inventory.json.gz').read_bytes() == (previous/'full_inventory.json.gz').read_bytes()
+    assert cfg['train']['geometry_cache'] == str(scratch/'train_geometry.pt')
+    assert not {'initial_ema', 'initial_sha256'} & cfg['train'].keys()
+    assert cfg['train']['epochs'] == cfg['train']['schedule_epochs'] == 16
+    assert cfg['train']['stage2']['epochs'] == 8 and cfg['train']['main_only'] is True
+    assert cfg['model'] == dict(prior['model'], ridge_transport=True)
+    assert cfg['detail_loss'] == {**prior['detail_loss'], **changes['detail_loss']}
+    assert all(cfg['detail_loss'][key] > 0 for key in RIDGE_WEIGHTS + PHASE_WEIGHTS)
+
+
+@pytest.mark.parametrize('key', RIDGE_WEIGHTS)
+def test_ridge_requires_every_positive_weight(key):
+    changes = dict(model=dict(ridge_transport=True), detail_loss=dict.fromkeys(RIDGE_WEIGHTS, 1.0))
+    model = dict(detail_transport=True, pyramid_transport=True, phase_transport=True)
+    for invalid in (0, -1, True, float('nan'), float('inf'), '1', None):
+        changes['detail_loss'][key] = invalid
+        with pytest.raises(ValueError, match=key):
+            apply_recipe(dict(model=model.copy()), changes, profile='ridge')
+    del changes['detail_loss'][key]
+    with pytest.raises(ValueError, match='ridge loss weights'):
+        apply_recipe(dict(model=model), changes, profile='ridge')
+
+
+def test_ridge_prohibits_mixed_or_downgraded_profiles():
+    model = dict(detail_transport=True, pyramid_transport=True, phase_transport=True)
+    changes = dict(model=dict(ridge_transport=True), detail_loss=dict.fromkeys(RIDGE_WEIGHTS, 1.0),
+                   train=dict(flow_lr_multiplier=1.2))
+    changes['detail_loss']['texture_energy'] = 0.01
+    for flag in (False, 1, 'true', None):
+        with pytest.raises(ValueError, match='profile'):
+            apply_recipe(dict(model=model), dict(changes, model=dict(ridge_transport=flag)), profile='ridge')
+    for key in model:
+        with pytest.raises(ValueError, match='phase transport run'):
+            apply_recipe(dict(model={**model, key: False}), changes, profile='ridge')
+        with pytest.raises(ValueError, match='Forbidden recipe key'):
+            apply_recipe(dict(model=model.copy()), dict(changes, model={key: True, 'ridge_transport': True}))
+    with pytest.raises(ValueError, match='profile'):
+        apply_recipe(dict(model=model), changes, profile='phase')
+    with pytest.raises(ValueError, match='profile'):
+        apply_recipe(dict(model=model), yaml.safe_load(PHASE.read_bytes()), profile='ridge')
+    with pytest.raises(ValueError, match='Forbidden recipe key'):
+        apply_recipe(dict(model=model.copy()), dict(changes, train=dict(initial_ema='old.pt')), profile='ridge')
+    cfg = dict(model=model)
+    apply_recipe(cfg, changes, profile='ridge')
+    assert cfg['train']['flow_lr_multiplier'] == 1.2
+    assert cfg['detail_loss']['texture_energy'] == 0.01
+    with pytest.raises(ValueError, match='profile'):
+        apply_recipe(cfg, yaml.safe_load(PHASE.read_bytes()), profile='phase')
+    with pytest.raises(ValueError, match='phase transport run'):
+        apply_recipe(cfg, changes, profile='ridge')
 
 
 @pytest.mark.parametrize('field,value', [
