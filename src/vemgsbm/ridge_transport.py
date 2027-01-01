@@ -114,7 +114,7 @@ def ridge_readout(model, source, condition, detail, image):
     return image + null_update(model.observation, delta), normal
 
 
-def _objective(prediction, target, prior, normal, scale, floor):
+def _objective(prediction, target, prior, normal, scale, floor, include_phase=False):
     with torch.autocast(prediction.device.type, enabled=False):
         # The local optical-flow proxy is a TRAIN-only, detached normal
         # component. Weak gradients cannot define a reliable displacement.
@@ -130,8 +130,13 @@ def _objective(prediction, target, prior, normal, scale, floor):
         # penalizes excess power as well as missing power. Use the weakest
         # TRAIN diagonal scale as a soft floor for low-contrast structure.
         estimate, truth = window_details(prediction.float()), window_details(target.float())
-        error = (estimate-truth).square()
+        difference = estimate-truth
+        error = difference.square()
         def pool(x):
+            if include_phase:
+                # Pool XY only. Reuse the signed windows and reference power
+                # for the phase loss in the packed model.
+                return F.avg_pool2d(x.flatten(0, 1), 5, 2, 2, count_include_pad=False)
             return F.avg_pool3d(x, (1, 5, 5), stride=(1, 2, 2), padding=(0, 2, 2),
                                 count_include_pad=False)
         energy = pool(truth.square())
@@ -148,6 +153,17 @@ def _objective(prediction, target, prior, normal, scale, floor):
         spatial = (1+.5*row[:, None])*(1+.5*col[None, :])
         mixed = (error.sum(1)+error[:, 2])*.25
         detail = (mixed*spatial).mean()/(spatial.mean()*scale.square())
+        if include_phase:
+            # Equal weight per origin parity, including incomplete borders.
+            scaled = difference/scale
+            penalty = F.smooth_l1_loss(scaled, torch.zeros_like(scaled), beta=.5, reduction='none')
+            gradient = sum(penalty[..., i::2, j::2].mean() for i in range(2) for j in range(2))/4
+            transfer = pool(estimate*truth)
+            denom = energy + .25*scale.square()
+            reliability = energy/denom
+            deficit = (energy-transfer).relu()/denom
+            texture = (reliability*deficit.square()).sum()/reliability.sum().clamp_min(1)
+            return vector, alignment, detail, gradient, texture
         return vector, alignment, detail
 
 

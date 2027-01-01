@@ -141,7 +141,7 @@ def _phase_objective(prediction, reference, scale):
         return gradient, texture
 
 
-def phase_terms(model, prediction, hr, lr, lifted, squared):
+def phase_terms(model, prediction, hr, lr, lifted, squared, *, scores=None):
     scale = model.scale
     # Soft whitening caps the emphasis on weak diagonal bands. The original
     # high-frequency NMSE and full-image losses remain in the objective.
@@ -149,7 +149,9 @@ def phase_terms(model, prediction, hr, lr, lifted, squared):
     weights = (scale/model.band_std[:, 1:].clamp_min(.5*scale))[:, index].clamp(.5, 2.)
     fine = (squared[:, index]*weights).mean()/weights.mean()
     args = (prediction, hr, scale)
-    if model.training and torch.is_grad_enabled() and model.gradient_checkpointing:
+    if scores is not None:
+        signed, texture = scores
+    elif model.training and torch.is_grad_enabled() and model.gradient_checkpointing:
         signed, texture = checkpoint(_phase_objective, *args, use_reentrant=False,
                                      preserve_rng_state=False)
     else:

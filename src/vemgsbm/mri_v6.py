@@ -25,6 +25,9 @@ def validate_flow(cfg):
     pyramid = model.get('pyramid_transport', False)
     phase = model.get('phase_transport', False)
     ridge = model.get('ridge_transport', False)
+    weave = model.get('weave_transport', False)
+    if type(weave) is not bool or (weave and not ridge):
+        raise ValueError('Weave transport requires ridge transport')
     if type(ridge) is not bool or (ridge and not phase):
         raise ValueError('Ridge transport requires phase transport')
     if type(phase) is not bool or (phase and (not pyramid or model.get('observation_model') != 'bicubic4')):
@@ -53,6 +56,8 @@ def validate_flow(cfg):
             expected.update(('fine_nmse', 'phase_gradient', 'texture_energy', 'dc_excess'))
         if ridge:
             expected.update(('ridge_vector', 'ridge_alignment', 'ridge_detail'))
+        if weave:
+            expected.update(('interior_detail', 'region_balance'))
         if set(weights) != expected or any(
                 type(w) not in (int, float) or not math.isfinite(w) or w <= 0 for w in weights.values()):
             raise ValueError('Expected positive detail transport loss weights')
@@ -223,7 +228,8 @@ class GeometricFlowSR25D(IsoHATBridge25D):
 
     def __init__(self, dim=128, bridge_width=96, tangent_dim=6, flow_width=48, source_std=.18,
                  observation_model='box4', observation_size=None, detail_transport=False,
-                 pyramid_transport=False, phase_transport=False, ridge_transport=False, **kwargs):
+                 pyramid_transport=False, phase_transport=False, ridge_transport=False,
+                 weave_transport=False, **kwargs):
         super().__init__(dim=dim, bridge_width=bridge_width, **kwargs)
         if (type(tangent_dim) is not int or not 5 <= tangent_dim <= 7 or not 0 < source_std <= 1
                 or self.residual_correction or self.detail_bridge or self.solver != 'euler'
@@ -237,6 +243,9 @@ class GeometricFlowSR25D(IsoHATBridge25D):
         self.pyramid_transport = pyramid_transport
         self.phase_transport = phase_transport
         self.ridge_transport = ridge_transport
+        self.weave_transport = weave_transport
+        if weave_transport and not ridge_transport:
+            raise ValueError('Weave transport requires ridge transport')
         if ridge_transport and not phase_transport:
             raise ValueError('Ridge transport requires phase transport')
         if phase_transport and (not pyramid_transport or observation_model != 'bicubic4'):
@@ -260,7 +269,13 @@ class GeometricFlowSR25D(IsoHATBridge25D):
             if pyramid_transport:
                 from .pyramid_transport import PyramidReadout
                 self.flow.pyramid = PyramidReadout(flow_width)
-                if phase_transport:
+                if weave_transport:
+                    from .weave_transport import PackedPhase, TissueHead, packed_head
+                    self.refinement.texture = nn.Conv3d(self.refinement.output.in_channels, 4, 1)
+                    self.flow.pyramid.phase = PackedPhase(dim, flow_width, tangent_dim)
+                    self.flow.pyramid.ridge = packed_head(128, 3)
+                    self.flow.pyramid.tissue = TissueHead()
+                elif phase_transport:
                     from .phase_transport import PhaseTransport
                     self.flow.pyramid.phase = PhaseTransport(dim, flow_width)
                     if ridge_transport:
@@ -403,6 +418,9 @@ class GeometricFlowSR25D(IsoHATBridge25D):
 
     def final_readout(self, source, detail, condition, *, diagnostics=False):
         before = self.lift(source, detail)
+        if self.weave_transport:
+            from .weave_transport import weave_readout
+            return weave_readout(self, source, condition, detail, before, diagnostics)
         phased = before
         if self.phase_transport:
             from .phase_transport import phase_readout
@@ -469,10 +487,14 @@ def flow_objective(obj, lr, hr, base, condition):
             terms.update(edge_nmse=edge, edge_gradient=signed,
                          correction=F.smooth_l1_loss(.5*v1, remaining, beta=.25),
                          range_penalty=((lifted-lifted.clamp(0, 1))/m.scale).square().mean())
-            if m.phase_transport:
+            if m.weave_transport:
+                from .weave_transport import weave_terms
+                terms.update(weave_terms(m, prediction, hr, lr, lifted, squared, before_phase,
+                                         normal, nonedge, base))
+            elif m.phase_transport:
                 from .phase_transport import phase_terms
                 terms.update(phase_terms(m, prediction, hr, lr, lifted, squared))
-            if m.ridge_transport:
+            if m.ridge_transport and not m.weave_transport:
                 from .ridge_transport import ridge_terms
                 terms.update(ridge_terms(m, prediction, hr, phased, normal))
             terms['loss'] = terms['loss'] + sum(terms[k]*w for k,w in obj.cfg['detail_loss'].items())
@@ -497,13 +519,20 @@ def flow_objective(obj, lr, hr, base, condition):
                 # Separate the physical readout from the flow proposal. Also
                 # compare actual images with identical projection at both steps
                 # on one TRAIN slab per rank. Neither diagnostic drives gradients.
-                projected = m.observation.project_bounded(midpoint[:1], lr[:1])
+                if m.weave_transport:
+                    from .weave_transport import probe_gains
+                    projected, gains = probe_gains(m, midpoint, before_phase, phased, prediction,
+                                                    hr, lr, nonedge)
+                    terms.update(gains, dc_clip_mae=(m.observation.downsample(
+                        lifted.clamp(0, 1))-lr).abs().mean())
+                else:
+                    projected = m.observation.project_bounded(midpoint[:1], lr[:1])
                 midpoint_mse = (projected-hr[:1]).square().mean()
                 endpoint_mse = (prediction[:1]-hr[:1]).square().mean()
                 terms.update(pyramid_gain=(proposal-target).square().mean()-(detail-target).square().mean(),
                              bounded_midpoint_mse=midpoint_mse,
                              bounded_step_gain=midpoint_mse-endpoint_mse)
-                if m.phase_transport:
+                if m.phase_transport and not m.weave_transport:
                     # Same single slab and bounded solve as the midpoint probe.
                     prior = m.observation.project_bounded(before_phase[:1], lr[:1])
                     prior_mse = (prior-hr[:1]).square().mean()

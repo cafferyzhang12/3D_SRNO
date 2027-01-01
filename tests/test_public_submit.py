@@ -10,13 +10,14 @@ import yaml
 
 @pytest.mark.parametrize('profile,previous', [
     ('pyramid', 'detail'), ('phase', 'pyramid'), ('ridge', 'ixi_phase_34dd83a'),
+    ('weave', 'ixi_ridge_25ccd5b'),
 ])
 def test_submission_keeps_comparison_separate_from_data(tmp_path, profile, previous):
     bash = shutil.which('bash') or 'C:/Program Files/Git/bin/bash.exe'
     if not Path(bash).is_file():
         pytest.skip('Bash unavailable')
     root = Path(__file__).resolve().parents[1]
-    owner = 'ixi_t2_x4_a101e81' if profile == 'ridge' else 'original'
+    owner = 'ixi_t2_x4_a101e81' if profile in ('ridge', 'weave') else 'original'
 
     def write(path, text='{}'):
         target = tmp_path/path
@@ -68,7 +69,7 @@ mri_slurm_submit() {{
         assert submit('ixi_t2', run, previous, profile, *extra).returncode
 
 
-@pytest.mark.parametrize('profile', ['pyramid', 'phase', 'ridge'])
+@pytest.mark.parametrize('profile', ['pyramid', 'phase', 'ridge', 'weave'])
 def test_preflight_checks_each_stage_and_rank(profile):
     jq = shutil.which('jq')
     if not jq:
@@ -85,7 +86,7 @@ def test_preflight_checks_each_stage_and_rank(profile):
 
     checks = [(0, 2, 'gradients', 'pyramid', 0), (1, 0, 'losses', 'tissue_nmse', 0),
               (1, 1, 'losses', 'z_nmse', 0)]
-    if profile in ('phase', 'ridge'):
+    if profile in ('phase', 'ridge', 'weave'):
         assert not accepted()
         for stage in report['stages']:
             for rank in stage['ranks']:
@@ -94,7 +95,7 @@ def test_preflight_checks_each_stage_and_rank(profile):
         checks += [(1, 2, 'gradients', 'phase', 0), (0, 0, 'losses', 'fine_nmse', 0),
                    (0, 1, 'losses', 'phase_gradient', -1), (1, 1, 'losses', 'texture_energy', -1),
                    (1, 0, 'losses', 'dc_excess', -1)]
-    if profile == 'ridge':
+    if profile in ('ridge', 'weave'):
         assert not accepted()
         for stage in report['stages']:
             for rank in stage['ranks']:
@@ -102,6 +103,14 @@ def test_preflight_checks_each_stage_and_rank(profile):
                 rank['losses'][-1].update(ridge_vector=0, ridge_alignment=0, ridge_detail=0)
         checks += [(1, 2, 'gradients', 'ridge', 0), (0, 0, 'losses', 'ridge_vector', -1),
                    (0, 1, 'losses', 'ridge_alignment', -1), (1, 1, 'losses', 'ridge_detail', -1)]
+    if profile == 'weave':
+        assert not accepted()
+        for stage in report['stages']:
+            for rank in stage['ranks']:
+                rank['gradients'][-1].update(tissue=1)
+                rank['losses'][-1].update(interior_detail=0, region_balance=0, interior_mse_gain=-.1)
+        checks += [(1, 2, 'gradients', 'tissue', 0), (0, 0, 'losses', 'interior_detail', -1),
+                   (0, 1, 'losses', 'region_balance', -1)]
     assert accepted()
     for stage, rank, group, field, invalid in checks:
         values = report['stages'][stage]['ranks'][rank][group][-1]

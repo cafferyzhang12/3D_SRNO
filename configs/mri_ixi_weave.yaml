@@ -1,0 +1,12 @@
+# Inherit the ridge cohort and the full 16+8 epoch schedule. Start fresh.
+model:
+  weave_transport: true
+detail_loss:
+  interior_detail: 0.020
+  region_balance: 0.018
+  tissue_nmse: 0.020
+  ridge_vector: 0.008
+  ridge_alignment: 0.012
+  ridge_detail: 0.014
+  edge_nmse: 0.0020
+  texture_energy: 0.007

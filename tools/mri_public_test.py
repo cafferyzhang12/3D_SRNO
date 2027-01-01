@@ -192,6 +192,9 @@ def run(checkpoint, inventory, output, device='cuda'):
                                 projection='guarded', phase_readout='overlapping_haar_null_update')
             if cfg['model'].get('ridge_transport'):
                 identity.update(ridge_transport=True, ridge_readout='chart_hr_jet_null_update')
+            if cfg['model'].get('weave_transport'):
+                identity.update(weave_transport=True, ridge_readout='packed_confidence_jet',
+                                tissue_readout='same_plane_opposite_lattice')
         metrics, records = validate(model, ordered, cfg, context, output, extractors=extractors,
                                     slice_psnr=True, on_scored_case=observer)
         report = dict(**identity, metrics=_summarize(metrics, records, cases), cases=records)

@@ -203,6 +203,8 @@ def geometry_contract(cfg, digest):
                             bounded_iterations=PrecisionObservation.iterations)
         if cfg['model'].get('ridge_transport'):
             contract.update(ridge_transport='chart_hr_jet_v1')
+        if cfg['model'].get('weave_transport'):
+            contract.update(weave_transport='packed_xy_confidence_tissue_v1')
     return contract
 
 
@@ -325,6 +327,8 @@ def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
                               readout='overlapping_haar_null_update')
             if model.ridge_transport:
                 report.update(readout='overlapping_haar_then_chart_hr_jet')
+            if model.weave_transport:
+                report.update(readout='packed_haar_confidence_jet_tissue')
         else:
             report = fit_observation_v6(dataset, max_cases=cfg['geometry']['calibration_cases'], seed=seed)
         chart, diagnostics = fit_frame(torch.cat(patches), stats, model.chart.dim, seed)
@@ -793,6 +797,8 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                                         'pyramid_gain', 'bounded_midpoint_mse', 'bounded_step_gain',
                                         'phase_prior_mse', 'phase_mse_gain', 'dc_clip_mae',
                                         'ridge_prior_mse', 'ridge_mse_gain',
+                                        'tissue_prior_mse', 'tissue_mse_gain',
+                                        'interior_prior_mse', 'interior_mse_gain',
                                         'dc_violation', 'start_residual_rms_ratio', 'normalized_mse',
                                         'texture_ssim', 'texture_contrast'):
                                 if key in terms:

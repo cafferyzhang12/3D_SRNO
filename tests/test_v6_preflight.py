@@ -243,6 +243,7 @@ def test_ridge_requires_ixi_and_all_parent_transports(section, key, value):
         PROBE['required_gpus'](cfg)
 
 
+@pytest.mark.parametrize('weave', [False, True])
 @pytest.mark.parametrize('first_peak,extra_peak,extra_rate,expected', [
     (53.86, 61.58, 100., 'refinement_only'),
     (59, 68, 99., 'refinement_only'),  # saved activations win a 1% throughput tie
@@ -252,9 +253,13 @@ def test_ridge_requires_ixi_and_all_parent_transports(section, key, value):
     (59.01, None, None, 1),  # insufficient headroom to try
 ])
 def test_ridge_checkpoint_search_keeps_full_planes_and_batch(tmp_path, monkeypatch, first_peak,
-                                                            extra_peak, extra_rate, expected):
+                                                            extra_peak, extra_rate, expected, weave):
     monkeypatch.setenv('SLURM_JOB_ID', '1234')
     cfg = ridge_config()
+    if weave:
+        cfg['model']['weave_transport'] = True
+        if expected == 'refinement_only' and extra_rate <= 100.:
+            expected = 1  # Only retain more activations for a measured speedup.
     probes = [(1, 2, 68.01, 100.), (1, 3, None, None), (1, 4, 62., 100.), (2, 1, first_peak, 100.)]
     if first_peak <= 59:
         probes.append((2, 'refinement_only', extra_peak, extra_rate))
@@ -382,8 +387,22 @@ def test_ridge_measurements_require_nonnegative_losses_and_prior_with_signed_gai
             verify({**terms, key: torch.tensor(-.1)}, final=False, ridge=True)
 
 
-@pytest.mark.parametrize('ridge', [False, True])
-def test_transport_gradients_cannot_mask_a_dead_parent_or_sibling(ridge):
+def test_weave_requires_both_losses_and_signed_probes():
+    terms = {k: torch.tensor(1.) for group in ('FLOW_TERMS', 'PYRAMID_TERMS', 'PHASE_TERMS',
+                                              'RIDGE_TERMS', 'WEAVE_TERMS') for k in PROBE[group]}
+    terms.update(dc_violation=torch.tensor(0.), interior_mse_gain=torch.tensor(-.1))
+    verify = PROBE['flow_measurements']
+    assert verify(terms, final=True, weave=True)['interior_mse_gain'] < 0
+    for key in PROBE['WEAVE_TERMS']:
+        with pytest.raises(RuntimeError, match='supervision'):
+            verify({k:v for k,v in terms.items() if k != key}, final=True, weave=True)
+    for key in PROBE['WEAVE_LOSSES']:
+        with pytest.raises(RuntimeError, match='supervision'):
+            verify({**terms, key: torch.tensor(-1.)}, final=True, weave=True)
+
+
+@pytest.mark.parametrize('ridge,weave', [(False, False), (True, False), (True, True)])
+def test_transport_gradients_cannot_mask_a_dead_parent_or_sibling(ridge, weave):
     model = torch.nn.Module()
     model.detail_transport = True
     model.flow = torch.nn.Linear(1, 1, bias=False)
@@ -392,8 +411,13 @@ def test_transport_gradients_cannot_mask_a_dead_parent_or_sibling(ridge):
     model.flow.pyramid.phase = torch.nn.Linear(1, 1, bias=False)
     if ridge:
         model.flow.pyramid.ridge = torch.nn.Linear(1, 1, bias=False)
+    if weave:
+        model.weave_transport = True
+        model.flow.pyramid.tissue = torch.nn.Linear(1, 1, bias=False)
     groups = PROBE['flow_parameter_groups'](model, pyramid=True, phase=True, ridge=ridge)
     heads = ('phase', 'ridge') if ridge else ('phase',)
+    if weave:
+        heads += ('tissue',)
     assert groups.keys() == {'flow', 'corrector', 'pyramid', *heads}
     assert sum(map(len, groups.values())) == len(set(model.parameters())) == 3 + len(heads)
     assert groups['pyramid'][0] is model.flow.pyramid.weight

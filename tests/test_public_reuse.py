@@ -21,6 +21,7 @@ BASE = Path(__file__).resolve().parents[1]/'configs/mri_v6_geometric_flow.yaml'
 PYRAMID = BASE.with_name('mri_ixi_pyramid.yaml')
 PHASE = BASE.with_name('mri_ixi_phase.yaml')
 RIDGE = BASE.with_name('mri_ixi_ridge.yaml')
+WEAVE = BASE.with_name('mri_ixi_weave.yaml')
 PHASE_WEIGHTS = ('fine_nmse', 'phase_gradient', 'texture_energy', 'dc_excess')
 RIDGE_WEIGHTS = ('ridge_vector', 'ridge_alignment', 'ridge_detail')
 
@@ -192,17 +193,22 @@ def test_phase_opt_in_and_inheritance():
         apply_recipe(cfg, yaml.safe_load(PYRAMID.read_bytes()), profile='pyramid')
 
 
-def test_ridge_requires_completed_phase_and_keeps_frozen_data(frozen):
+@pytest.mark.parametrize('profile,recipe_path,parent', [
+    ('ridge', RIDGE, PHASE), ('weave', WEAVE, RIDGE),
+])
+def test_new_readout_requires_completed_parent_and_keeps_frozen_data(frozen, profile, recipe_path, parent):
     previous, run, scratch = (frozen[k] for k in ('previous', 'run', 'scratch'))
     formal = previous/'formal.yaml'
     prior = yaml.safe_load(formal.read_bytes())
     for recipe in (frozen['recipe'], PYRAMID):
         apply_recipe(prior, yaml.safe_load(recipe.read_bytes()))
+    if profile == 'weave':
+        apply_recipe(prior, yaml.safe_load(PHASE.read_bytes()))
     formal.write_text(yaml.safe_dump(prior))
-    args = dict(frozen, recipe=RIDGE, profile='ridge')
-    with pytest.raises(ValueError, match='phase transport run'):
+    args = dict(frozen, recipe=recipe_path, profile=profile)
+    with pytest.raises(ValueError, match='(phase|ridge) transport run'):
         reuse(**args)
-    apply_recipe(prior, yaml.safe_load(PHASE.read_bytes()))
+    apply_recipe(prior, yaml.safe_load(parent.read_bytes()))
     formal.write_text(yaml.safe_dump(prior))
     (previous/'history.json').write_text('do not read')
     with pytest.raises(ValueError, match='Missing previous report'):
@@ -210,7 +216,7 @@ def test_ridge_requires_completed_phase_and_keeps_frozen_data(frozen):
     (previous/'test').mkdir()
     (previous/'test/test.json').write_text('do not read')
     cfg = reuse(**args)
-    changes = yaml.safe_load(RIDGE.read_bytes())
+    changes = yaml.safe_load(recipe_path.read_bytes())
     assert cfg['data'] == prior['data'] and 'test' not in cfg['data']
     assert cfg['benchmark'] == prior['benchmark']
     assert (run/'full_inventory.json.gz').read_bytes() == (previous/'full_inventory.json.gz').read_bytes()
@@ -218,7 +224,7 @@ def test_ridge_requires_completed_phase_and_keeps_frozen_data(frozen):
     assert not {'initial_ema', 'initial_sha256'} & cfg['train'].keys()
     assert cfg['train']['epochs'] == cfg['train']['schedule_epochs'] == 16
     assert cfg['train']['stage2']['epochs'] == 8 and cfg['train']['main_only'] is True
-    assert cfg['model'] == dict(prior['model'], ridge_transport=True)
+    assert cfg['model'] == {**prior['model'], profile+'_transport': True}
     assert cfg['detail_loss'] == {**prior['detail_loss'], **changes['detail_loss']}
     assert all(cfg['detail_loss'][key] > 0 for key in RIDGE_WEIGHTS + PHASE_WEIGHTS)
 

@@ -44,6 +44,9 @@ PHASE_PROBE_HEADROOM = 9 * GIB
 PHASE_TERMS = ('fine_nmse', 'phase_gradient', 'texture_energy', 'dc_excess')
 RIDGE_LOSSES = ('ridge_vector', 'ridge_alignment', 'ridge_detail')
 RIDGE_TERMS = (*RIDGE_LOSSES, 'ridge_prior_mse', 'ridge_mse_gain')
+WEAVE_LOSSES = ('interior_detail', 'region_balance')
+WEAVE_TERMS = (*WEAVE_LOSSES, 'tissue_prior_mse', 'tissue_mse_gain',
+               'interior_prior_mse', 'interior_mse_gain')
 FLOW_TERMS = ('loss', 'flow_matching', 'hf_nmse', 'mean_nmse', 'curvature_rms',
               'velocity_rms', 'dc_violation', 'gate_mean', 'uncertainty_loss',
               'start_residual_rms_ratio')
@@ -58,6 +61,9 @@ def required_gpus(cfg):
     model = cfg['model']
     phase = model.get('phase_transport', False)
     ridge = model.get('ridge_transport', False)
+    weave = model.get('weave_transport', False)
+    if type(weave) is not bool or weave and not ridge:
+        raise ValueError('weave_transport requires ridge_transport')
     if (type(phase) is not bool
             or phase and (not is_flow(cfg) or model.get('pyramid_transport') is not True)):
         raise ValueError('phase_transport requires geometric flow with pyramid_transport')
@@ -201,9 +207,10 @@ def flow_bank_diagnostics(bank, case_count):
     return summary
 
 
-def flow_measurements(terms, *, final, pyramid=False, phase=False, ridge=False):
+def flow_measurements(terms, *, final, pyramid=False, phase=False, ridge=False, weave=False):
     import torch
 
+    ridge = ridge or weave
     phase = phase or ridge
     pyramid = pyramid or phase
     if pyramid and not all(key in terms for key in PYRAMID_TERMS):
@@ -212,6 +219,8 @@ def flow_measurements(terms, *, final, pyramid=False, phase=False, ridge=False):
         raise RuntimeError(f'Missing phase supervision: {missing}')
     if ridge and (missing := [key for key in RIDGE_TERMS if key not in terms]):
         raise RuntimeError(f'Missing ridge supervision: {missing}')
+    if weave and (missing := [key for key in WEAVE_TERMS if key not in terms]):
+        raise RuntimeError(f'Missing weave supervision: {missing}')
     values = torch.stack([value.detach().reshape(()) for value in terms.values()]).float().tolist()
     checks = dict(zip(terms, values, strict=True))
     if (not all(math.isfinite(value) for value in values)
@@ -220,6 +229,8 @@ def flow_measurements(terms, *, final, pyramid=False, phase=False, ridge=False):
             or phase and min(checks[key] for key in PHASE_TERMS) < 0
             or phase and final and checks['fine_nmse'] == 0
             or ridge and min(checks[key] for key in (*RIDGE_LOSSES, 'ridge_prior_mse')) < 0
+            or weave and min(checks[key] for key in (*WEAVE_LOSSES, 'tissue_prior_mse',
+                                                      'interior_prior_mse')) < 0
             or final and min(checks['curvature_rms'], checks['velocity_rms']) <= 0):
         raise RuntimeError(f'Invalid geometric flow supervision: {checks}')
     if pyramid or 'bounded_lr_mae' in checks:
@@ -228,11 +239,13 @@ def flow_measurements(terms, *, final, pyramid=False, phase=False, ridge=False):
 
 
 def flow_parameter_groups(model, *, pyramid, phase, ridge=False):
-    # Assign both sibling heads before their parents so a live child
+    # Assign sibling heads before their parents so a live child
     # cannot conceal a dead pyramid or flow module on any rank.
     modules = {}
     if ridge:
         modules['ridge'] = model.flow.pyramid.ridge
+        if getattr(model, 'weave_transport', False):
+            modules['tissue'] = model.flow.pyramid.tissue
     if phase:
         modules['phase'] = model.flow.pyramid.phase
     if pyramid:
@@ -263,6 +276,8 @@ def gradient_norms(groups, *, flow, final):
         required += ('phase',)
     if 'ridge' in groups:
         required += ('ridge',)
+    if 'tissue' in groups:
+        required += ('tissue',)
     if flow and (not all(math.isfinite(value) for value in norms.values())
                  or final and min(norms[key] for key in required) <= 0):
         raise RuntimeError(f'Invalid geometric flow gradients: {norms}')
@@ -428,7 +443,8 @@ def rank_trial(args):
                     terms = wrapped(lr, hr, batch['id'])
                 if flow:
                     flow_values = flow_measurements(terms, final=index == steps-1,
-                                                    pyramid=pyramid, phase=phase, ridge=ridge)
+                                                    pyramid=pyramid, phase=phase, ridge=ridge,
+                                                    weave=cfg['model'].get('weave_transport', False))
                 elif not torch.isfinite(terms['loss']):
                     raise FloatingPointError('Nonfinite preflight loss')
                 with timer.mark('backward'):
@@ -722,7 +738,7 @@ def progressive_preflight(cfg,scratch,devices,trial):
             chosen = max(compiled, key=lambda row: row['patches_per_second'])
             # The short smoke timing is noisy. For ridge only, spend spare
             # memory on saved encoder activations within 1% of peak throughput.
-            if ridge and len(compiled) == 2:
+            if ridge and not cfg['model'].get('weave_transport') and len(compiled) == 2:
                 extra = compiled[1]
                 if (extra['peak_reserved'] > first['peak_reserved']
                         and extra['patches_per_second'] >= .99 * chosen['patches_per_second']):
