@@ -9,6 +9,7 @@ source scripts/mri_slurm_dependencies.sh
 [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,60}$ ]]
 export MRI_BENCHMARK="$1" RUN_ID="$2" MRI_GPUS=3 MRI_V3_PROJECT_ROOT="$PWD" GSBM_PROJECT_ROOT="$PWD"
 unset MRI_PREVIOUS_RUN MRI_DETAIL_RECIPE MRI_PUBLIC_PROFILE
+unset MRI_LOOM_ARM MRI_LOOM_ROOT
 [[ $# -le 5 ]]
 if [[ $# -ge 3 ]]; then
     [[ "$1" == ixi_t2 && "$3" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,60}$ && "$2" != "$3" ]]
@@ -16,7 +17,7 @@ if [[ $# -ge 3 ]]; then
     if [[ $# == 3 ]]; then
         export MRI_PUBLIC_PROFILE=detail MRI_DETAIL_RECIPE="$PWD/configs/mri_ixi_detail_transport.yaml"
     else
-        [[ "$4" == pyramid || "$4" == phase || "$4" == ridge || "$4" == weave ]]
+        [[ "$4" == pyramid || "$4" == phase || "$4" == ridge || "$4" == weave || "$4" == loom ]]
         export MRI_PUBLIC_PROFILE="$4" MRI_DETAIL_RECIPE="$PWD/configs/mri_ixi_$4.yaml"
     fi
     for file in protocol.json full_inventory.json.gz cohorts.json formal.yaml history.json test/test.json; do
@@ -70,7 +71,13 @@ fi
 mkdir -p tmp runs/mri/v6 reports/slurm
 mkdir "$MRI_V3_SCRATCH" "$MRI_V3_RUN_DIR"
 git rev-parse HEAD > "$MRI_V3_RUN_DIR/source_commit"
-job=$(mri_slurm_submit "" --qos=normal --job-name="sr6-$MRI_BENCHMARK" \
+options=()
+if [[ "${MRI_PUBLIC_PROFILE:-}" == loom ]]; then
+    export MRI_LOOM_ARM=A MRI_LOOM_ROOT="$RUN_ID"
+    # Fixed duration plus an eight-hour scheduling window.
+    options=(--time=24:00:00 --time-min=24:00:00 --deadline="$(date -d 'now + 32 hours' +%Y-%m-%dT%H:%M:%S)")
+fi
+job=$(mri_slurm_submit "" "${options[@]}" --qos=normal --job-name="sr6-$MRI_BENCHMARK" \
       --output="reports/slurm/$RUN_ID-train-%j.out" \
       --error="reports/slurm/$RUN_ID-train-%j.err" scripts/mri_public.sbatch)
 printf 'train-test\t%s\n' "$job" | tee "$MRI_V3_RUN_DIR/jobs.tsv"

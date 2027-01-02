@@ -17,10 +17,24 @@ scratch="$MRI_V3_SCRATCH"
 profile="${MRI_PUBLIC_PROFILE:-detail}"
 [[ "$run" == "$PWD/runs/mri/v6/$RUN_ID" && "$scratch" == "$PWD/tmp/$RUN_ID" ]]
 [[ "$MRI_GPUS" == 3 && "$(git rev-parse HEAD)" == "$(<"$run/source_commit")" ]]
+variant=()
+if [[ "$profile" == loom ]]; then
+    root="$PWD/runs/mri/v6/${MRI_LOOM_ROOT:?}"
+    [[ "$(git rev-parse HEAD)" == "$(<"$root/source_commit")" ]]
+    echo "Loom arm ${MRI_LOOM_ARM:?}, study=${MRI_LOOM_STUDY:-0}"
+    if [[ "$MRI_LOOM_ARM" == VAL ]]; then
+        [[ -s "$root/test/comparison.json" && "$RUN_ID" == "${MRI_LOOM_ROOT}_VAL" ]]
+        gsbm_torchrun tools/mri_loom_study.py "$root" --probes "$run/probes"
+        [[ -s "$run/probes/paired.json" ]]
+        bash scripts/mri_loom_followup.sh
+        exit 0
+    fi
+    variant=(--arm "$MRI_LOOM_ARM")
+fi
 if [[ ! -s "$scratch/public.yaml" && -n "${MRI_PREVIOUS_RUN:-}" ]]; then
     cp "$MRI_DETAIL_RECIPE" "$run/recipe.yaml"
     "$GSBM_PYTHON" tools/mri_public_reuse.py --previous "$MRI_PREVIOUS_RUN" \
-        --run "$run" --scratch "$scratch" --recipe "$run/recipe.yaml" --profile "$profile"
+        --run "$run" --scratch "$scratch" --recipe "$run/recipe.yaml" --profile "$profile" "${variant[@]}"
 elif [[ ! -s "$scratch/public.yaml" ]]; then
     checksum=()
     if [[ "$MRI_BENCHMARK" == ixi_t2 ]]; then
@@ -40,10 +54,10 @@ if [[ ! -s "$run/formal.yaml" ]]; then
         --weights "$MRI_PERCEPTUAL_WEIGHTS" --geometry "$scratch/train_geometry.pt"
     cp "$scratch/selected.json" "$scratch/trainval_inventory.json.gz" "$scratch/formal.yaml" "$run/"
 fi
-jq -e --slurpfile p "$run/protocol.json" '
+jq -e --arg recipe "$profile" --slurpfile p "$run/protocol.json" '
     .main_only and .world_size == 3 and .architecture == "GeometricFlowSR25D" and
     (.stages | length == 2) and all(.stages[]; (.ranks | length == 3) and
-        .peak_reserved <= (68 * 1073741824) and .patches_per_second > 0 and
+        .peak_reserved <= ((if $recipe == "loom" then 70 else 68 end) * 1073741824) and .patches_per_second > 0 and
         all(.ranks[]; .compiled_graphs > 0 and .gradients[-1].chart > 0 and
             .gradients[-1].flow > 0 and .gradients[-1].refinement > 0)) and
     .validation_smoke.slice_count == $p[0].splits.val.slices' "$run/selected.json" >/dev/null
@@ -53,7 +67,7 @@ jq '{projected_hours, validation_seconds, batches: [.stages[].batch_size]}' "$ru
 if [[ -n "${MRI_PREVIOUS_RUN:-}" ]]; then
     jq -e 'all(.stages[].ranks[]; .gradients[-1].corrector > 0 and
         .losses[-1].bounded_lr_mae >= 0 and .losses[-1].edge_nmse > 0)' "$run/selected.json" >/dev/null
-    if [[ "$profile" == pyramid || "$profile" == phase || "$profile" == ridge || "$profile" == weave ]]; then
+    if [[ "$profile" =~ ^(pyramid|phase|ridge|weave|loom)$ ]]; then
         jq -e --arg profile "$profile" '
             def finite: type == "number" and isfinite and (isnan | not);
             def positive: finite and . > 0;
@@ -64,12 +78,16 @@ if [[ -n "${MRI_PREVIOUS_RUN:-}" ]]; then
                     ($g.phase | positive) and ($l.fine_nmse | positive) and
                     ($l.phase_gradient | nonnegative) and ($l.texture_energy | nonnegative) and
                     ($l.dc_excess | nonnegative))) and
-                (($profile != "ridge" and $profile != "weave") or (
+                (($profile != "ridge" and $profile != "weave" and $profile != "loom") or (
                     ($g.ridge | positive) and ($l.ridge_vector | nonnegative) and
                     ($l.ridge_alignment | nonnegative) and ($l.ridge_detail | nonnegative))) and
-                ($profile != "weave" or (
+                (($profile != "weave" and $profile != "loom") or (
                     ($g.tissue | positive) and ($l.interior_detail | nonnegative) and
-                    ($l.region_balance | nonnegative) and ($l.interior_mse_gain | finite))))' \
+                    ($l.region_balance | nonnegative) and ($l.interior_mse_gain | finite))) and
+                ($profile != "loom" or (
+                    ($g.innovation | positive) and ($l.polarity | nonnegative) and
+                    ($l.magnitude | nonnegative) and ($l.pyramid_excess | nonnegative) and
+                    ($l.innovation_mse_gain | finite))))' \
             "$run/selected.json" >/dev/null
     fi
 fi
@@ -91,3 +109,11 @@ if [[ -n "${MRI_PREVIOUS_RUN:-}" ]]; then
     "$GSBM_PYTHON" tools/mri_public_report.py --previous "$MRI_PREVIOUS_RUN" --run "$run"
 fi
 echo "Completed public main-model training and TEST"
+if [[ "$profile" == loom && "${MRI_LOOM_STUDY:-0}" == 1 ]]; then
+    jq -e --arg arm "$MRI_LOOM_ARM" '.loom_arm == $arm' "$run/test/test.json" >/dev/null
+    if [[ "$MRI_LOOM_ARM" == E ]]; then
+        "$GSBM_PYTHON" tools/mri_loom_study.py "$root"
+    else
+        bash scripts/mri_loom_followup.sh
+    fi
+fi

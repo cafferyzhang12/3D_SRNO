@@ -10,6 +10,12 @@ from .hybrid import IsoHATBridge25D
 from .observation_v6 import ObservationV6
 
 
+LOOM_ARMS = ('A', 'B', 'C', 'D', 'E')
+VAL_PROBES = ('no_pyramid', 'no_wave', 'no_ridge', 'no_tissue', 'no_remote',
+              'reset_state', 'no_feedback', 'dc0', 'dc24', 'no_depth',
+              'no_innovation', 'linear_shift')
+
+
 def validate_flow(cfg):
     model, train = cfg['model'], cfg['train']
     if (train.get('main_only') is not True or cfg['sampling'].get('solver') != 'euler'
@@ -26,6 +32,9 @@ def validate_flow(cfg):
     phase = model.get('phase_transport', False)
     ridge = model.get('ridge_transport', False)
     weave = model.get('weave_transport', False)
+    arm = model.get('loom_arm')
+    if arm is not None and (arm not in LOOM_ARMS or not weave):
+        raise ValueError('Loom requires a registered Weave arm')
     if type(weave) is not bool or (weave and not ridge):
         raise ValueError('Weave transport requires ridge transport')
     if type(ridge) is not bool or (ridge and not phase):
@@ -58,6 +67,8 @@ def validate_flow(cfg):
             expected.update(('ridge_vector', 'ridge_alignment', 'ridge_detail'))
         if weave:
             expected.update(('interior_detail', 'region_balance'))
+        if arm:
+            expected.update(('polarity', 'magnitude', 'pyramid_excess'))
         if set(weights) != expected or any(
                 type(w) not in (int, float) or not math.isfinite(w) or w <= 0 for w in weights.values()):
             raise ValueError('Expected positive detail transport loss weights')
@@ -66,8 +77,10 @@ def validate_flow(cfg):
     losses = cfg.get('flow_loss', {})
     if set(losses) != {'flow_matching', 'hf_nmse', 'coarse_nmse', 'mean_nmse',
                        'midpoint_nmse', 'uncertainty_loss'} or any(
-                           not math.isfinite(w) or w <= 0 for w in losses.values()):
-        raise ValueError('Expected positive geometric flow loss weights')
+                           type(w) not in (int, float) or not math.isfinite(w) or
+                           (w != 0 if k == 'flow_matching' and arm in ('D', 'E') else w <= 0)
+                           for k, w in losses.items()):
+        raise ValueError('Expected positive geometric flow loss weights except for D/E FM')
 
 
 @torch.no_grad()
@@ -129,6 +142,7 @@ class ConditionalChart(nn.Module):
 
     def __init__(self, channels, prior_width, width, dim, detail_transport=False):
         super().__init__()
+        self.mode = 'quadratic'
         self.dim = dim
         self.fine = nn.Conv3d(prior_width, width, 1)
         self.coarse = nn.Sequential(nn.Conv3d(channels, width, 1), nn.SiLU(),
@@ -154,6 +168,8 @@ class ConditionalChart(nn.Module):
             combined = combined + self.structure_features(structure)
         context = self.fuse(combined)
         origin, angles, scales = self.local(context).float().split([15, 2*self.dim, 15], 1)
+        if self.mode == 'fixed':
+            origin, angles, scales = map(torch.zeros_like, (origin, angles, scales))
         angles = (.4 * angles.tanh()).chunk(2, 1)
         rotations = tuple((angle.cos(), angle.sin()) for angle in angles)
         return LocalGeometry(context, .35*origin.tanh(), rotations, 1+.6*scales.tanh(),
@@ -174,6 +190,8 @@ class ConditionalChart(nn.Module):
         return torch.cat((z, n), 1)
 
     def bend(self, z, geo):
+        if self.mode != 'quadratic':
+            return torch.zeros_like(geo.origin[:, self.dim:])
         # Diagonal scaling on both sides gives a conditional symmetric form.
         t = z * geo.gain[:, :self.dim]
         quadratic = t.index_select(1, self.i) * t.index_select(1, self.j)
@@ -229,7 +247,7 @@ class GeometricFlowSR25D(IsoHATBridge25D):
     def __init__(self, dim=128, bridge_width=96, tangent_dim=6, flow_width=48, source_std=.18,
                  observation_model='box4', observation_size=None, detail_transport=False,
                  pyramid_transport=False, phase_transport=False, ridge_transport=False,
-                 weave_transport=False, **kwargs):
+                 weave_transport=False, loom_arm=None, **kwargs):
         super().__init__(dim=dim, bridge_width=bridge_width, **kwargs)
         if (type(tangent_dim) is not int or not 5 <= tangent_dim <= 7 or not 0 < source_std <= 1
                 or self.residual_correction or self.detail_bridge or self.solver != 'euler'
@@ -244,6 +262,9 @@ class GeometricFlowSR25D(IsoHATBridge25D):
         self.phase_transport = phase_transport
         self.ridge_transport = ridge_transport
         self.weave_transport = weave_transport
+        self.loom_arm = loom_arm
+        if loom_arm is not None and (loom_arm not in LOOM_ARMS or not weave_transport):
+            raise ValueError('Loom requires a registered Weave arm')
         if weave_transport and not ridge_transport:
             raise ValueError('Weave transport requires ridge transport')
         if ridge_transport and not phase_transport:
@@ -253,6 +274,11 @@ class GeometricFlowSR25D(IsoHATBridge25D):
         if pyramid_transport and not detail_transport:
             raise ValueError('The Haar pyramid requires detail transport')
         self.chart = ConditionalChart(dim, bridge_width, flow_width, tangent_dim, detail_transport)
+        if loom_arm in ('B', 'C', 'E'):
+            self.chart.mode = 'fixed' if loom_arm == 'C' else 'affine'
+            self.chart.form_delta.requires_grad_(False)
+            if loom_arm == 'C':
+                self.chart.local.requires_grad_(False)
         self.flow = Velocity(flow_width)
         self.source_std = source_std
         self.whole_plane = observation_model != 'box4'
@@ -275,6 +301,9 @@ class GeometricFlowSR25D(IsoHATBridge25D):
                     self.flow.pyramid.phase = PackedPhase(dim, flow_width, tangent_dim)
                     self.flow.pyramid.ridge = packed_head(128, 3)
                     self.flow.pyramid.tissue = TissueHead()
+                    if loom_arm:
+                        from .loom_transport import FineInnovation
+                        self.flow.pyramid.loom = FineInnovation()
                 elif phase_transport:
                     from .phase_transport import PhaseTransport
                     self.flow.pyramid.phase = PhaseTransport(dim, flow_width)
@@ -394,21 +423,26 @@ class GeometricFlowSR25D(IsoHATBridge25D):
                             dtype=source.center.dtype, generator=generator)
         return source.center + self.source_std * source.geo.mobility * noise
 
-    def integrate(self, source, start, *, return_midpoint=False, return_proposal=False):
+    def integrate(self, source, start, *, return_midpoint=False, return_proposal=False, probe=None):
         t = start.new_zeros((len(start), 1, 1, 1, 1))
         initial, _ = self.chart.decode(start, source.geo)
         v0 = self.velocity(source, start, t, initial)
         mid = start + .5*v0
         middle, _ = self.chart.decode(mid, source.geo)
-        v1 = self.velocity(source, mid, t+.5, middle)
+        # Reset only what the second field reads. Keep the actual accumulator
+        # and downstream pyramid input unchanged.
+        state, observed = (start, initial) if probe == 'reset_state' else (mid, middle)
+        v1 = self.velocity(source, state, t+.5, observed)
         if self.detail_transport:
-            midpoint, feedback = self.lift(source, middle, feedback=True)
-            v1 = v1 + self.flow.corrector(initial, middle, feedback, source.geo)
+            midpoint, feedback = self.lift(source, observed, feedback=True)
+            if probe == 'no_feedback':
+                feedback = torch.zeros_like(feedback)
+            v1 = v1 + self.flow.corrector(initial, observed, feedback, source.geo)
         proposal, bend = self.chart.decode(mid + .5*v1, source.geo)
         # The shared velocity stays in chart coordinates. Only the final
         # readout works in the fixed, physical Haar basis, before lifting.
         detail = (self.flow.pyramid(proposal, middle, source.geo, source.lr, self.scale)
-                  if self.pyramid_transport else proposal)
+                  if self.pyramid_transport and probe != 'no_pyramid' else proposal)
         if return_midpoint:
             if not self.detail_transport:
                 midpoint = self.lift(source, middle)
@@ -416,11 +450,11 @@ class GeometricFlowSR25D(IsoHATBridge25D):
             return (*result, proposal) if return_proposal else result
         return detail, middle, bend, v0, v1
 
-    def final_readout(self, source, detail, condition, *, diagnostics=False):
+    def final_readout(self, source, detail, condition, *, diagnostics=False, probe=None):
         before = self.lift(source, detail)
         if self.weave_transport:
             from .weave_transport import weave_readout
-            return weave_readout(self, source, condition, detail, before, diagnostics)
+            return weave_readout(self, source, condition, detail, before, diagnostics, probe)
         phased = before
         if self.phase_transport:
             from .phase_transport import phase_readout
@@ -434,14 +468,21 @@ class GeometricFlowSR25D(IsoHATBridge25D):
         return lifted, before
 
     @torch.no_grad()
-    def restore(self, lr, base=None, steps=2, generator=None, atlas=None, *, stochastic=False):
+    def restore(self, lr, base=None, steps=2, generator=None, atlas=None, *, stochastic=False, probe=None):
+        if probe is not None and (probe not in VAL_PROBES or self.training or self.loom_arm != 'A'
+                                  or stochastic):
+            raise ValueError('Probes require deterministic inference on the full Loom model')
         if steps != 2 or atlas is not None:
             raise ValueError('Geometric flow has a two-step solver with an internal chart')
         condition = self.lr_encoder(lr)
         source = self.source(lr, self.prepare_base(lr) if base is None else base, condition)
         start = self.sample_start(source, generator) if stochastic else source.center
-        detail = self.integrate(source, start)[0]
-        lifted, _ = self.final_readout(source, detail, condition)
+        detail = self.integrate(source, start, probe=probe)[0]
+        lifted, _ = self.final_readout(source, detail, condition, probe=probe)
+        if probe == 'dc0':
+            return lifted.clamp(0., 1.)
+        if probe == 'dc24':
+            return self.observation.project_bounded(lifted, lr, baseline_only=True)
         return self.observation.project_bounded(lifted, lr, self.observation_tolerance)
 
 
@@ -489,6 +530,11 @@ def flow_objective(obj, lr, hr, base, condition):
                          range_penalty=((lifted-lifted.clamp(0, 1))/m.scale).square().mean())
             if m.weave_transport:
                 from .weave_transport import weave_terms
+                if m.loom_arm:
+                    from .loom_transport import innovation_terms
+                    phased, rough, sign, size = phased
+                    terms.update(innovation_terms(m.flow.pyramid.loom, rough, sign, size, hr,
+                                                  m.scale, proposal, detail, target))
                 terms.update(weave_terms(m, prediction, hr, lr, lifted, squared, before_phase,
                                          normal, nonedge, base))
             elif m.phase_transport:

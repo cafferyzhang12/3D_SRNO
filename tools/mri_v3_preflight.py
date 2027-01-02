@@ -20,6 +20,14 @@ import yaml
 
 GIB = 2**30
 PEAK_LIMIT = 68 * GIB
+
+
+def reservation_limit(cfg):
+    # Leave at least ~9 GiB for CUDA/NCCL on the A800-80GB. Avoid dropping
+    # another full encoder group for a sub-GiB difference in allocator bins.
+    return 70 * GIB if cfg['model'].get('loom_arm') else PEAK_LIMIT
+
+
 CANDIDATES = ((32, 3), (48, 4), (28, 2), (32, 4))
 PROGRESSIVE_CANDIDATES = (
     ((32, 2), (48, 3), (48, 4), (32, 3)),
@@ -207,9 +215,10 @@ def flow_bank_diagnostics(bank, case_count):
     return summary
 
 
-def flow_measurements(terms, *, final, pyramid=False, phase=False, ridge=False, weave=False):
+def flow_measurements(terms, *, final, pyramid=False, phase=False, ridge=False, weave=False, arm=None):
     import torch
 
+    weave = weave or bool(arm)
     ridge = ridge or weave
     phase = phase or ridge
     pyramid = pyramid or phase
@@ -223,6 +232,12 @@ def flow_measurements(terms, *, final, pyramid=False, phase=False, ridge=False, 
         raise RuntimeError(f'Missing weave supervision: {missing}')
     values = torch.stack([value.detach().reshape(()) for value in terms.values()]).float().tolist()
     checks = dict(zip(terms, values, strict=True))
+    if arm:
+        required = ('polarity', 'magnitude', 'pyramid_excess', 'innovation_prior_mse', 'ordinary_prior_mse')
+        if (any(checks.get(k, -1.) < 0 for k in required)
+                or not {'ordinary_mse_gain', 'innovation_mse_gain'} <= checks.keys()
+                or arm in ('B', 'C', 'E') and checks['curvature_rms'] != 0):
+            raise RuntimeError('Invalid Loom supervision or chart mode')
     if (not all(math.isfinite(value) for value in values)
             or not 0 <= checks['dc_violation'] <= 2.e-5
             or pyramid and min(checks['tissue_nmse'], checks['z_nmse']) < 0
@@ -231,7 +246,8 @@ def flow_measurements(terms, *, final, pyramid=False, phase=False, ridge=False, 
             or ridge and min(checks[key] for key in (*RIDGE_LOSSES, 'ridge_prior_mse')) < 0
             or weave and min(checks[key] for key in (*WEAVE_LOSSES, 'tissue_prior_mse',
                                                       'interior_prior_mse')) < 0
-            or final and min(checks['curvature_rms'], checks['velocity_rms']) <= 0):
+            or final and (checks['velocity_rms'] <= 0 or
+                          arm not in ('B', 'C', 'E') and checks['curvature_rms'] <= 0)):
         raise RuntimeError(f'Invalid geometric flow supervision: {checks}')
     if pyramid or 'bounded_lr_mae' in checks:
         return checks
@@ -246,6 +262,8 @@ def flow_parameter_groups(model, *, pyramid, phase, ridge=False):
         modules['ridge'] = model.flow.pyramid.ridge
         if getattr(model, 'weave_transport', False):
             modules['tissue'] = model.flow.pyramid.tissue
+        if getattr(model, 'loom_arm', None):
+            modules['innovation'] = model.flow.pyramid.loom
     if phase:
         modules['phase'] = model.flow.pyramid.phase
     if pyramid:
@@ -278,6 +296,8 @@ def gradient_norms(groups, *, flow, final):
         required += ('ridge',)
     if 'tissue' in groups:
         required += ('tissue',)
+    if 'innovation' in groups:
+        required += ('innovation',)
     if flow and (not all(math.isfinite(value) for value in norms.values())
                  or final and min(norms[key] for key in required) <= 0):
         raise RuntimeError(f'Invalid geometric flow gradients: {norms}')
@@ -444,7 +464,8 @@ def rank_trial(args):
                 if flow:
                     flow_values = flow_measurements(terms, final=index == steps-1,
                                                     pyramid=pyramid, phase=phase, ridge=ridge,
-                                                    weave=cfg['model'].get('weave_transport', False))
+                                                    weave=cfg['model'].get('weave_transport', False),
+                                                    arm=cfg['model'].get('loom_arm'))
                 elif not torch.isfinite(terms['loss']):
                     raise FloatingPointError('Nonfinite preflight loss')
                 with timer.mark('backward'):
@@ -518,7 +539,7 @@ def rank_trial(args):
         smoke = None
         # Skip VAL when even one worker already exceeded the budget. Include
         # the peak during validation in the accepted flow trial's reservation.
-        if args.measure_val and (not flow or not context.sum([peaks['peak_reserved'] > PEAK_LIMIT])[0]):
+        if args.measure_val and (not flow or not context.sum([peaks['peak_reserved'] > reservation_limit(cfg)])[0]):
             start = time.perf_counter()
             metrics, _ = validate(ema.model,val.all_cases,cfg,context,scratch,atlas,extractors)
             smoke = {**metrics,'seconds':time.perf_counter()-start}
@@ -660,6 +681,7 @@ def progressive_preflight(cfg,scratch,devices,trial):
     phase = cfg['model'].get('phase_transport', False)
     ridge = cfg['model'].get('ridge_transport', False)
     main_only = cfg['train'].get('main_only',False)
+    limit = reservation_limit(cfg)
     world = required_gpus(cfg)
     if len(devices) != world:
         raise ValueError('Preflight device count does not match the training profile')
@@ -705,17 +727,17 @@ def progressive_preflight(cfg,scratch,devices,trial):
             if result is None:
                 continue
             _,row = result
-            if flow and row['peak_reserved'] > PEAK_LIMIT:
+            if flow and row['peak_reserved'] > limit:
                 continue
             if not flow and row['validation_smoke'] is not None:
                 val_seconds = row['validation_smoke']['seconds']
                 validation_smoke = row['validation_smoke']
-            if row['peak_reserved'] <= PEAK_LIMIT:
+            if row['peak_reserved'] <= limit:
                 compiled.append(row)
                 if main_only or len(compiled)==2:
                     break
         if not compiled:
-            raise RuntimeError(f'No compiled {world}-rank candidate completed stage {stage} under 68 GiB')
+            raise RuntimeError(f'No compiled {world}-rank candidate completed stage {stage} under {limit//GIB} GiB')
         if flow and stage == 1:
             # The sole accepted stage-1 trial must have passed VAL with the
             # same weights, graph and reservation, even after an OOM retry.
@@ -730,10 +752,10 @@ def progressive_preflight(cfg,scratch,devices,trial):
             first = compiled[0]
             headroom = PHASE_PROBE_HEADROOM if phase else PYRAMID_PROBE_HEADROOM
             if (stage == 2 and type(first['checkpointing']) is int and first['checkpointing'] == 1
-                    and first['peak_reserved'] <= PEAK_LIMIT - headroom):
+                    and first['peak_reserved'] <= limit - headroom):
                 result = trial(first['batch_size'], 'refinement_only', 's2_ddp_refinement_only',
                                stage=2, measure_val=False)
-                if result is not None and result[1]['peak_reserved'] <= PEAK_LIMIT:
+                if result is not None and result[1]['peak_reserved'] <= limit:
                     compiled.append(result[1])
             chosen = max(compiled, key=lambda row: row['patches_per_second'])
             # The short smoke timing is noisy. For ridge only, spend spare

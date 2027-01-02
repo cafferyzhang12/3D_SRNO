@@ -52,7 +52,7 @@ class PrecisionObservation(DetailObservation):
         return ((after.mean(xy, keepdim=True) < before.mean(xy, keepdim=True))
                 & (after.amax(xy, keepdim=True) <= before.amax(xy, keepdim=True)))
 
-    def project_bounded(self, x, lr, tolerance=None):
+    def project_bounded(self, x, lr, tolerance=None, *, baseline_only=False):
         # As in DetailObservation, use the measured LR itself and preserve
         # its one-sided constraints at 0 and 1 via PlaneObservation.project.
         with torch.autocast(x.device.type, enabled=False):
@@ -62,4 +62,6 @@ class PrecisionObservation(DetailObservation):
                 previous, last = last, _clip(self.project(point, lr))
                 if step == DetailObservation.iterations:
                     baseline = last
+                    if baseline_only:
+                        return baseline
             return torch.where(self._accept(baseline, last, lr), last, baseline)

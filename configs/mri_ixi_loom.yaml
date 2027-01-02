@@ -1,0 +1,17 @@
+# All five arms inherit the identical Weave split, optimizer budget and seed.
+detail_loss:
+  polarity: 0.025
+  magnitude: 0.012
+  pyramid_excess: 0.025
+  ridge_alignment: 0.016
+  fine_nmse: 0.023
+  interior_detail: 0.023
+  ridge_detail: 0.017
+  range_penalty: 0.040
+train:
+  flow_lr_multiplier: 1.10
+  stage2:
+    learning_rate: 0.000035
+    loss:
+      texture_ssim: 0.24
+      normalized_mse: 0.16

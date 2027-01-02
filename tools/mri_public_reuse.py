@@ -60,9 +60,14 @@ WEAVE_RECIPE_KEYS = {
     'model': {'weave_transport'},
     'detail_loss': RIDGE_RECIPE_KEYS['detail_loss'] | WEAVE_LOSSES,
 }
+LOOM_LOSSES = {'polarity', 'magnitude', 'pyramid_excess'}
+LOOM_RECIPE_KEYS = {'detail_loss': WEAVE_RECIPE_KEYS['detail_loss'] | LOOM_LOSSES,
+                    'train': {'flow_lr_multiplier': None,
+                              'stage2': {'learning_rate': None, 'loss': LOSS_KEYS}}}
 PROFILES = {'detail': RECIPE_KEYS, 'pyramid': PYRAMID_RECIPE_KEYS,
+            'loom': LOOM_RECIPE_KEYS,
             'phase': PHASE_RECIPE_KEYS, 'ridge': RIDGE_RECIPE_KEYS, 'weave': WEAVE_RECIPE_KEYS}
-POSITIVE_KEYS = PHASE_LOSSES | RIDGE_LOSSES | WEAVE_LOSSES | {
+POSITIVE_KEYS = PHASE_LOSSES | RIDGE_LOSSES | WEAVE_LOSSES | LOOM_LOSSES | {
     'learning_rate', 'flow_lr_multiplier', 'tissue_nmse', 'z_nmse'}
 DEV = ('train', 'val')
 SPLITS = (*DEV, 'test')
@@ -94,8 +99,25 @@ def _merge_recipe(cfg, changes, allowed, prefix=''):
             cfg[key] = value
 
 
-def apply_recipe(cfg, changes, *, profile=None):
+def apply_recipe(cfg, changes, *, profile=None, arm=None):
     """Permit only overrides belonging to the most specific enabled profile."""
+    if profile == 'loom':
+        from vemgsbm.mri_v6 import LOOM_ARMS
+        parent = cfg.get('model', {})
+        if (arm not in LOOM_ARMS or 'loom_arm' in parent or not all(
+                parent.get(k+'_transport') is True for k in ('detail','pyramid','phase','ridge','weave'))):
+            raise ValueError('Loom requires an explicit arm and a completed Weave parent')
+        candidate = copy.deepcopy(cfg)
+        _merge_recipe(candidate, changes, LOOM_RECIPE_KEYS)
+        if not LOOM_LOSSES <= changes.get('detail_loss', {}).keys():
+            raise ValueError('Loom requires all innovation weights')
+        candidate['model']['loom_arm'] = arm
+        if arm in ('D', 'E'):
+            candidate['flow_loss']['flow_matching'] = 0.
+        cfg.update(candidate)
+        return
+    if arm is not None:
+        raise ValueError('Only Loom supports ablation arms')
     model = changes.get('model') if isinstance(changes, dict) else None
     weave = isinstance(model, dict) and model.get('weave_transport') is True
     ridge = isinstance(model, dict) and model.get('ridge_transport') is True
@@ -178,7 +200,7 @@ def check_protocol(cfg, protocol, cohorts, compressed):
     return {key: full['splits'][key] for key in DEV}
 
 
-def reuse(previous, run, scratch, recipe, profile=None):
+def reuse(previous, run, scratch, recipe, profile=None, arm=None):
     previous, run, scratch = previous.resolve(strict=True), run.resolve(), scratch.resolve()
     geometry = scratch/'train_geometry.pt'
     if len({previous, run, scratch}) != 3:
@@ -207,7 +229,7 @@ def reuse(previous, run, scratch, recipe, profile=None):
     model = cfg['model']
     previous_detail = model.get('detail_transport') is True
     previous_pyramid = model.get('pyramid_transport') is True and not model.get('phase_transport')
-    apply_recipe(cfg, yaml.safe_load(recipe.read_bytes()), profile=profile)
+    apply_recipe(cfg, yaml.safe_load(recipe.read_bytes()), profile=profile, arm=arm)
     model, train = cfg['model'], cfg['train']
     if model.get('pyramid_transport'):
         if model.get('phase_transport') and not model.get('ridge_transport') and not previous_pyramid:
@@ -256,6 +278,7 @@ def main(argv=None):
     for key in ('previous', 'run', 'scratch', 'recipe'):
         parser.add_argument('--' + key, type=Path, required=True)
     parser.add_argument('--profile', choices=tuple(PROFILES))
+    parser.add_argument('--arm', choices=tuple('ABCDE'))
     reuse(**vars(parser.parse_args(argv)))
 
 

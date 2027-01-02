@@ -229,6 +229,25 @@ def test_new_readout_requires_completed_parent_and_keeps_frozen_data(frozen, pro
     assert all(cfg['detail_loss'][key] > 0 for key in RIDGE_WEIGHTS + PHASE_WEIGHTS)
 
 
+@pytest.mark.parametrize('arm', list('ABCDE'))
+def test_loom_keeps_weave_protocol_and_budget(frozen, arm):
+    previous = frozen['previous']
+    formal = previous/'formal.yaml'
+    prior = yaml.safe_load(formal.read_bytes())
+    for recipe in (frozen['recipe'], PYRAMID, PHASE, RIDGE, WEAVE):
+        apply_recipe(prior, yaml.safe_load(recipe.read_bytes()))
+    formal.write_text(yaml.safe_dump(prior))
+    (previous/'history.json').write_text('do not read')
+    (previous/'test').mkdir()
+    (previous/'test/test.json').write_text('do not read')
+    cfg = reuse(**dict(frozen, recipe=BASE.with_name('mri_ixi_loom.yaml'), profile='loom', arm=arm))
+    assert cfg['data'] == prior['data'] and cfg['benchmark'] == prior['benchmark']
+    assert cfg['model'] == dict(prior['model'], loom_arm=arm)
+    assert (cfg['flow_loss']['flow_matching'] == 0) == (arm in 'DE')
+    assert cfg['train']['epochs'] == 16 and cfg['train']['stage2']['epochs'] == 8
+    assert 'initial_ema' not in cfg['train']
+
+
 @pytest.mark.parametrize('key', RIDGE_WEIGHTS)
 def test_ridge_requires_every_positive_weight(key):
     changes = dict(model=dict(ridge_transport=True), detail_loss=dict.fromkeys(RIDGE_WEIGHTS, 1.0))

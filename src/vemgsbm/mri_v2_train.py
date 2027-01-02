@@ -205,6 +205,8 @@ def geometry_contract(cfg, digest):
             contract.update(ridge_transport='chart_hr_jet_v1')
         if cfg['model'].get('weave_transport'):
             contract.update(weave_transport='packed_xy_confidence_tissue_v1')
+        if cfg['model'].get('loom_arm'):
+            contract.update(loom_arm=cfg['model']['loom_arm'])
     return contract
 
 
@@ -329,6 +331,8 @@ def _prepare_isohat_geometry(model, dataset, cfg, device, digest):
                 report.update(readout='overlapping_haar_then_chart_hr_jet')
             if model.weave_transport:
                 report.update(readout='packed_haar_confidence_jet_tissue')
+            if model.loom_arm:
+                report.update(readout='signed_fine_innovation', chart_mode=model.chart.mode)
         else:
             report = fit_observation_v6(dataset, max_cases=cfg['geometry']['calibration_cases'], seed=seed)
         chart, diagnostics = fit_frame(torch.cat(patches), stats, model.chart.dim, seed)
@@ -458,7 +462,9 @@ def validate(model, cases, cfg, context, directory, atlas=None, extractors=None,
                     perceptual = consume_case(volume,case,paired,features,predicted,reference,
                         context.device,cfg['perceptual'].get('batch_size',8),observe=observe)
                     if on_scored_case is not None:
-                        on_scored_case(case, volume)
+                        extra = on_scored_case(case, volume)
+                        if extra is not None:
+                            row['texture_stats'] = extra
                 finally:
                     volume._mmap.close()
                 totals += [row['squared_error_sum'],row['pixel_count'],
@@ -799,6 +805,8 @@ def run(config, inventory=None, device='auto', resume=None, evaluate=False):
                                         'ridge_prior_mse', 'ridge_mse_gain',
                                         'tissue_prior_mse', 'tissue_mse_gain',
                                         'interior_prior_mse', 'interior_mse_gain',
+                                        'innovation_prior_mse', 'innovation_mse_gain',
+                                        'ordinary_prior_mse', 'ordinary_mse_gain',
                                         'dc_violation', 'start_residual_rms_ratio', 'normalized_mse',
                                         'texture_ssim', 'texture_contrast'):
                                 if key in terms:

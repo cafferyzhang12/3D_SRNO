@@ -195,6 +195,14 @@ def run(checkpoint, inventory, output, device='cuda'):
             if cfg['model'].get('weave_transport'):
                 identity.update(weave_transport=True, ridge_readout='packed_confidence_jet',
                                 tissue_readout='same_plane_opposite_lattice')
+            if cfg['model'].get('loom_arm'):
+                from vemgsbm.loom_transport import texture_stats
+                def observer(case, volume):
+                    save_central_slice(output/'central_slices', case, volume)
+                    return texture_stats(case, volume, model.scale)
+                identity.update(loom_arm=model.loom_arm, chart_mode=model.chart.mode,
+                                fm_weight=cfg['flow_loss']['flow_matching'],
+                                innovation='signed_xy_depth_consensus')
         metrics, records = validate(model, ordered, cfg, context, output, extractors=extractors,
                                     slice_psnr=True, on_scored_case=observer)
         report = dict(**identity, metrics=_summarize(metrics, records, cases), cases=records)

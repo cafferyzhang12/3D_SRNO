@@ -95,12 +95,12 @@ class TissueHead(nn.Module):
         self.encode = nn.Conv2d(128, 64, 1)
         self.decode = nn.Sequential(nn.Conv2d(64, 64, 1), nn.SiLU(), packed_head(64, 1))
 
-    def forward(self, shared, support):
+    def forward(self, shared, support, *, local_only=False):
         # Only the high-pass residual of a learned descriptor travels between
         # sites. Absolute intensities and raw image patches remain local.
         q, v, local = self.encode(shared).split((16, 16, 32), 1)
         v = v - F.avg_pool2d(v, 3, 1, 1, count_include_pad=False)
-        remote = retrieve(q, v[:, :15], support.to(q.dtype))
+        remote = torch.zeros_like(q) if local_only else retrieve(q, v[:, :15], support.to(q.dtype))
         return self.decode(torch.cat((local, v, remote), 1))
 
 
@@ -113,7 +113,8 @@ def confidence(gx, gy, orientation, scale):
     return ((.65*power+.35*alignment)/(power+scale.square())).clamp(0., 1.)
 
 
-def _corrections(branch, image, base, lr, texture, condition, context, local, structure, scale):
+def _corrections(branch, image, base, lr, texture, condition, context, local, structure, scale,
+                 probe=None):
     with torch.autocast(image.device.type, enabled=False):
         x = image.float()
         jet = image_jet(x)
@@ -126,7 +127,7 @@ def _corrections(branch, image, base, lr, texture, condition, context, local, st
         support = _interpolate_xy((envelope/(envelope+.25*scale)).reshape_as(lr), 4)
     shared, phase = branch.phase(condition, context, structure, local, texture, descriptor)
     motion = branch.ridge(shared)
-    tissue = branch.tissue(shared, bank)
+    tissue = branch.tissue(shared, bank, local_only=probe == 'no_remote')
     with torch.autocast(image.device.type, enabled=False):
         coef = _unpack(phase.float(), len(x)).tanh()
         wave = .25*scale*overlap_adjoint((coef*support)[..., :-1, :-1])
@@ -135,7 +136,8 @@ def _corrections(branch, image, base, lr, texture, condition, context, local, st
         trust = confidence(gx, gy, direction, scale)
         geometry = support*(.08+.92*trust)
         dx, dy = steer_shift(u, v, gx, gy, direction, scale)
-        ridge = geometry*(taylor_step(jet, dx, dy) + scale*(1+trust)*signed)
+        motion_term = gx*dx+gy*dy if probe == 'linear_shift' else taylor_step(jet, dx, dy)
+        ridge = geometry*(motion_term + scale*(1+trust)*signed)
         normal = geometry*(gx.detach()*dx+gy.detach()*dy) / (
             gx.detach().square()+gy.detach().square()+scale.square()).sqrt()
         # Same LR-derived evidence routes the complementary budget. A floor
@@ -143,10 +145,24 @@ def _corrections(branch, image, base, lr, texture, condition, context, local, st
         strength = _interpolate_xy(structure[:, 7:8].float(), 4)
         interior = support*(1-.92*trust)*(.25+.75*strength)
         fill = interior*scale*_unpack(tissue.float(), len(x)).tanh()
+        # Freeze the inputs to the last head for independent leave-one-out
+        # probes. The interventions below remove only the indicated summand.
+        rough = (x+wave+ridge+fill).detach() if hasattr(branch, 'loom') else None
+        if probe == 'no_wave':
+            wave = torch.zeros_like(wave)
+        if probe == 'no_ridge':
+            ridge = torch.zeros_like(ridge)
+        if probe == 'no_tissue':
+            fill = torch.zeros_like(fill)
+    if rough is None:
         return wave, ridge, fill, normal
+    pulse, sign, size = branch.loom(shared, rough, trust, lr, scale, single=probe == 'no_depth')
+    if probe == 'no_innovation':
+        pulse = torch.zeros_like(pulse)
+    return wave, ridge, fill, normal, pulse, sign, size
 
 
-def weave_readout(model, source, condition, detail, before, diagnostics):
+def weave_readout(model, source, condition, detail, before, diagnostics, probe=None):
     branch = model.flow.pyramid
     with torch.autocast(before.device.type, enabled=False):
         coords = model.chart.inverse(detail, source.geo)
@@ -158,16 +174,26 @@ def weave_readout(model, source, condition, detail, before, diagnostics):
         batches = zip(*(x.split(16) for x in args), strict=True)
         parts = [checkpoint(_corrections, branch, *batch, model.scale, use_reentrant=False,
                             preserve_rng_state=False) for batch in batches]
-        wave, ridge, fill, normal = (torch.cat(group) for group in zip(*parts, strict=True))
+        outputs = tuple(torch.cat(group) for group in zip(*parts, strict=True))
     else:
-        wave, ridge, fill, normal = _corrections(branch, *args, model.scale)
+        outputs = _corrections(branch, *args, model.scale, probe)
+    wave, ridge, fill, normal = outputs[:4]
     # The LR projector is linear. Apply it once to the sum of all corrections.
-    lifted = before + null_update(model.observation, wave+ridge+fill)
+    residual = wave+ridge+fill
+    if model.loom_arm:
+        pulse, sign, size = outputs[4:]
+        if diagnostics:
+            with torch.no_grad():
+                rough = before + null_update(model.observation, residual)
+        residual = residual + pulse
+    lifted = before + null_update(model.observation, residual)
     if not diagnostics:
         return lifted, before
     with torch.no_grad():
         partial = torch.cat((wave[:1], wave[:1]+ridge[:1]))
         probes = before[:1] + null_update(model.observation, partial)
+        if model.loom_arm:
+            probes = (torch.cat((probes, rough[:1])), rough, sign, size)
     return lifted, before, probes, normal
 
 
@@ -219,10 +245,14 @@ def probe_gains(model, midpoint, before, probes, prediction, target, lr, nonedge
     images = torch.cat((midpoint[:1], before[:1], probes))
     projected = model.observation.project_bounded(images, lr[:1].expand(len(images), -1, -1, -1, -1))
     errors = (torch.cat((projected[1:], prediction[:1]))-target[:1]).square()
-    prior, phase, ridge, full = errors.mean((1, 2, 3, 4)).unbind()
+    prior, phase, ridge, *tail = errors.mean((1, 2, 3, 4)).unbind()
     mask = nonedge[:1]
-    tissue, final = ((errors[2:]*mask).sum((1, 2, 3, 4))/mask.sum().clamp_min(1)).unbind()
+    tissue, final, *end = ((errors[2:]*mask).sum((1, 2, 3, 4))/mask.sum().clamp_min(1)).unbind()
+    extra = {}
+    if model.loom_arm:
+        extra.update(innovation_prior_mse=tail[0], innovation_mse_gain=tail[0]-tail[1],
+                     ordinary_prior_mse=final, ordinary_mse_gain=final-end[0])
     return projected[:1], dict(phase_prior_mse=prior, phase_mse_gain=prior-phase,
                                ridge_prior_mse=phase, ridge_mse_gain=phase-ridge,
-                               tissue_prior_mse=ridge, tissue_mse_gain=ridge-full,
-                               interior_prior_mse=tissue, interior_mse_gain=tissue-final)
+                               tissue_prior_mse=ridge, tissue_mse_gain=ridge-tail[0],
+                               interior_prior_mse=tissue, interior_mse_gain=tissue-final, **extra)
